@@ -1,3 +1,13 @@
+## v1.5.6-fh3.1-2
+
+### Changed
+
+* Raise the engine backfill threshold default to 320 blocks (about 64s at 200ms blocks, was reth's
+  32), with a 640-block buffer. With full pruning a pipeline cycle takes ~13s, which let more than
+  32 blocks pile up, so the node never left backfill and stayed behind the chain head. Full pruning
+  (`--full`) works again; override with `--engine.backfill-threshold`. Uses `streamingfast/reth`
+  `release/base-2.x` at `7d774052` (streamingfast/reth#116).
+
 ## v1.5.6-fh3.1-1
 
 ### Fixed
