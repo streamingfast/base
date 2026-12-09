@@ -2,16 +2,15 @@
 
 use std::{
     fs,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr},
     num::{NonZeroUsize, ParseIntError},
-    ops::{Deref, DerefMut},
+    ops::Deref,
     path::PathBuf,
     str::FromStr,
 };
 
 use alloy_primitives::{B256, b256};
 use alloy_provider::Provider;
-use alloy_signer_local::PrivateKeySigner;
 use backon::Retryable;
 use base_common_genesis::RollupConfig;
 use base_consensus_derive::ChainProvider;
@@ -21,44 +20,21 @@ use base_consensus_gossip::{
     DEFAULT_MAX_PENDING_OUTGOING_CONNECTIONS, DEFAULT_PENDING_DIAL_TIMEOUT, GaterConfig,
 };
 use base_consensus_node::NetworkConfig;
-use base_consensus_peers::{BootNode, BootStoreFile, PeerMonitoring, PeerScoreLevel};
+use base_consensus_peers::{BootNode, BootStoreFile, PeerMonitoring, PeerScoreLevel, PeerUtils};
 use base_consensus_providers::{AlloyChainProvider, L1RpcProvider};
 use base_retry::RetryConfig;
 use clap::Parser;
-use discv5::enr::k256;
+use discv5::{Enr, enr::k256};
 use eyre::{Result, WrapErr};
-use libp2p::identity::Keypair;
+use libp2p::{Multiaddr, identity::Keypair, multiaddr::Protocol};
 use tokio::time::Duration;
 use tracing::{error, info, warn};
 use url::Url;
 
-use crate::signer::{SignerArgs, SignerArgsParseError};
-
-/// Resolves a hostname or IP address string to an [`IpAddr`].
-///
-/// Accepts either:
-/// - A valid IP address string (e.g., "127.0.0.1", "`::1`")
-/// - A DNS hostname (e.g., "node1.example.com")
-///
-/// For DNS hostnames, this performs synchronous DNS resolution and returns the first
-/// resolved IP address.
-fn resolve_host(host: &str) -> Result<IpAddr, String> {
-    // First, try to parse as a direct IP address
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(ip);
-    }
-
-    // If that fails, try DNS resolution
-    // We append a port to make it a valid socket address for resolution
-    let socket_addr = format!("{host}:0");
-    match socket_addr.to_socket_addrs() {
-        Ok(mut addrs) => addrs
-            .next()
-            .map(|addr| addr.ip())
-            .ok_or_else(|| format!("DNS resolution for '{host}' returned no addresses")),
-        Err(e) => Err(format!("Failed to resolve '{host}': {e}")),
-    }
-}
+use crate::{
+    resolve_host,
+    signer::{SignerArgs, SignerArgsParseError},
+};
 
 fn parse_nonzero_usize(arg: &str) -> Result<NonZeroUsize, String> {
     let value = arg.parse::<usize>().map_err(|err| err.to_string())?;
@@ -250,6 +226,21 @@ pub struct P2PNetworkArgs {
     )]
     pub bootnodes_file: Option<PathBuf>,
 
+    /// Comma-separated trusted consensus peers, as multiaddrs with a `/p2p/<peer-id>` component
+    /// or ENRs (the `ENR` field of `opp2p_self`).
+    ///
+    /// Trusted peers are dialed at startup, redialed while disconnected, exempt from
+    /// `--p2p.peers.hi` and score bans, and receive every gossiped block as gossipsub explicit
+    /// peers. List each other on both nodes: a node refuses mesh GRAFTs from peers it trusts, so
+    /// a one-sided entry only speeds up one direction and logs warnings on the trusting node.
+    #[arg(
+        id = "consensus_p2p_trusted_peers",
+        long = "p2p.trusted-peers",
+        value_delimiter = ',',
+        env = "BASE_NODE_P2P_TRUSTED_PEERS"
+    )]
+    pub trusted_peers: Vec<String>,
+
     /// Optionally enable topic scoring.
     ///
     /// Topic scoring is a mechanism to score peers based on their behavior in the gossip network.
@@ -351,12 +342,6 @@ impl Deref for P2PArgs {
     }
 }
 
-impl DerefMut for P2PArgs {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.network
-    }
-}
-
 /// P2P CLI flags for an embedded validator-only node.
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddedP2PArgs {
@@ -391,27 +376,6 @@ pub enum P2PConfigError {
 }
 
 impl P2PArgs {
-    fn check_ports_inner(ip_addr: IpAddr, tcp_port: u16, udp_port: u16) -> Result<()> {
-        if tcp_port == 0 {
-            return Ok(());
-        }
-        if udp_port == 0 {
-            return Ok(());
-        }
-        let tcp_socket = std::net::TcpListener::bind((ip_addr, tcp_port));
-        let udp_socket = std::net::UdpSocket::bind((ip_addr, udp_port));
-        if let Err(e) = tcp_socket {
-            error!(target: "p2p::flags", tcp_port, error = %e, "Error binding TCP socket");
-            eyre::bail!("Error binding TCP socket on port {tcp_port}: {e}");
-        }
-        if let Err(e) = udp_socket {
-            error!(target: "p2p::flags", udp_port, error = %e, "Error binding UDP socket");
-            eyre::bail!("Error binding UDP socket on port {udp_port}: {e}");
-        }
-
-        Ok(())
-    }
-
     /// Checks if the listen ports are available on the system.
     ///
     /// If either of the ports are `0`, this check is skipped.
@@ -421,36 +385,31 @@ impl P2PArgs {
     /// - If the TCP port is already in use.
     /// - If the UDP port is already in use.
     pub fn check_ports(&self) -> Result<()> {
-        Self::check_ports_inner(self.listen_ip, self.listen_tcp_port, self.listen_udp_port)
-    }
-
-    /// Returns the private key as specified in the raw cli flag or via file path.
-    pub fn private_key(&self) -> Option<PrivateKeySigner> {
-        if let Some(key) = self.private_key {
-            match PrivateKeySigner::from_bytes(&key) {
-                Ok(signer) => return Some(signer),
-                Err(e) => {
-                    error!(target: "p2p::flags", error = %e, "Failed to parse private key");
-                    return None;
-                }
-            }
+        if self.listen_tcp_port == 0 || self.listen_udp_port == 0 {
+            return Ok(());
+        }
+        let tcp_socket = std::net::TcpListener::bind((self.listen_ip, self.listen_tcp_port));
+        let udp_socket = std::net::UdpSocket::bind((self.listen_ip, self.listen_udp_port));
+        if let Err(e) = tcp_socket {
+            error!(
+                target: "p2p::flags",
+                tcp_port = self.listen_tcp_port,
+                error = %e,
+                "Error binding TCP socket"
+            );
+            eyre::bail!("Error binding TCP socket on port {}: {e}", self.listen_tcp_port);
+        }
+        if let Err(e) = udp_socket {
+            error!(
+                target: "p2p::flags",
+                udp_port = self.listen_udp_port,
+                error = %e,
+                "Error binding UDP socket"
+            );
+            eyre::bail!("Error binding UDP socket on port {}: {e}", self.listen_udp_port);
         }
 
-        if let Some(path) = self.priv_path.as_ref()
-            && path.exists()
-        {
-            let contents = std::fs::read_to_string(path).ok()?;
-            let decoded = B256::from_str(&contents).ok()?;
-            match PrivateKeySigner::from_bytes(&decoded) {
-                Ok(signer) => return Some(signer),
-                Err(e) => {
-                    error!(target: "p2p::flags", error = %e, "Failed to parse private key from file");
-                    return None;
-                }
-            }
-        }
-
-        None
+        Ok(())
     }
 
     /// Returns the unsafe block signer from the CLI arguments.
@@ -731,6 +690,7 @@ impl P2PArgs {
             discovery_randomize: self.discovery_randomize.map(Duration::from_secs),
             enr_update: !static_ip,
             gossip_address,
+            reuse_listener_port: true,
             keypair,
             unsafe_block_signer,
             gossip_config,
@@ -750,6 +710,7 @@ impl P2PArgs {
             max_identify_peerstore_peers: self.identify_peerstore_size,
             bootnodes,
             rollup_config: config.clone(),
+            trusted_peers: self.trusted_peers()?,
             gossip_signer: self.signer.config(l2_chain_id)?,
         })
     }
@@ -781,6 +742,32 @@ impl P2PArgs {
         base_consensus_peers::SecretKeyLoader::load(key_path).map_err(|e| eyre::eyre!(e))
     }
 
+    /// Parses `--p2p.trusted-peers` into dialable multiaddrs that identify the peer.
+    pub fn trusted_peers(&self) -> Result<Vec<Multiaddr>> {
+        self.trusted_peers
+            .iter()
+            .map(|raw| {
+                let raw = raw.trim();
+                let addr = if raw.starts_with("enr:") {
+                    let enr = Enr::from_str(raw).map_err(|e| {
+                        eyre::eyre!("Failed to parse trusted peer ENR '{raw}': {e}")
+                    })?;
+                    PeerUtils::enr_to_multiaddr(&enr).ok_or_else(|| {
+                        eyre::eyre!("Trusted peer ENR '{raw}' has no TCP address or secp256k1 key")
+                    })?
+                } else {
+                    Multiaddr::from_str(raw).map_err(|e| {
+                        eyre::eyre!("Failed to parse trusted peer multiaddr '{raw}': {e}")
+                    })?
+                };
+                if !addr.iter().any(|p| matches!(p, Protocol::P2p(_))) {
+                    eyre::bail!("Trusted peer '{raw}' must include a /p2p/<peer-id> component");
+                }
+                Ok(addr)
+            })
+            .collect()
+    }
+
     fn bootnode_strings(&self) -> Result<Vec<String>> {
         let mut bootnodes = self.bootnodes.clone();
 
@@ -802,9 +789,12 @@ impl P2PArgs {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        str::FromStr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use alloy_primitives::{Address, b256};
@@ -996,6 +986,32 @@ mod tests {
         let args = MockCommand::parse_from(["test", "--p2p.bootnodes-file", "/tmp/bootnodes.txt"]);
 
         assert_eq!(args.p2p.bootnodes_file, Some(PathBuf::from("/tmp/bootnodes.txt")));
+    }
+
+    #[test]
+    fn test_p2p_trusted_peers_accepts_multiaddrs_and_enrs() {
+        let peer_id = Keypair::generate_secp256k1().public().to_peer_id();
+        let multiaddr = format!("/dns4/node-2.internal/tcp/9222/p2p/{peer_id}");
+        const ENR: &str = "enr:-J64QBbwPjPLZ6IOOToOLsSjtFUjjzN66qmBZdUexpO32Klrc458Q24kbty2PdRaLacHM5z-cZQr8mjeQu3pik6jPSOGAYYFIqBfgmlkgnY0gmlwhDaRWFWHb3BzdGFja4SzlAUAiXNlY3AyNTZrMaECmeSnJh7zjKrDSPoNMGXoopeDF4hhpj5I0OsQUUt4u8uDdGNwgiQGg3VkcIIkBg";
+        let args =
+            MockCommand::parse_from(["test", "--p2p.trusted-peers", &format!("{multiaddr},{ENR}")]);
+
+        let expected_enr_addr = PeerUtils::enr_to_multiaddr(&Enr::from_str(ENR).unwrap())
+            .expect("ENR has a TCP socket");
+        assert_eq!(
+            args.p2p.trusted_peers().unwrap(),
+            vec![Multiaddr::from_str(&multiaddr).unwrap(), expected_enr_addr]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_peer_id("/ip4/10.0.1.5/tcp/9222", "must include a /p2p/<peer-id>")]
+    #[case::bad_multiaddr("10.0.1.5:9222", "Failed to parse trusted peer multiaddr")]
+    #[case::bad_enr("enr:not-an-enr", "Failed to parse trusted peer ENR")]
+    fn test_p2p_trusted_peers_rejects_invalid(#[case] peer: &str, #[case] error: &str) {
+        let args = MockCommand::parse_from(["test", "--p2p.trusted-peers", peer]);
+        let err = args.p2p.trusted_peers().expect_err("invalid trusted peer must fail");
+        assert!(err.to_string().contains(error), "{err}");
     }
 
     #[test]

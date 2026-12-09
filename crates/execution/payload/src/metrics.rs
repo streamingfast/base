@@ -37,9 +37,13 @@ base_metrics::define_metrics! {
     )]
     predicate_bucket_wakeups: histogram,
     #[describe(
-        "Depth of validity-predicate index buckets, sampled once per build"
+        "Distinct validity-predicate index buckets, sampled once per build"
     )]
-    predicate_bucket_depth: histogram,
+    predicate_buckets: histogram,
+    #[describe(
+        "Depth of the deepest validity-predicate index bucket, sampled once per build"
+    )]
+    predicate_bucket_max_depth: histogram,
     #[describe(
         "Accounts read while evaluating validity predicates per block, counting every read"
     )]
@@ -70,8 +74,6 @@ base_metrics::define_metrics! {
     resting_predicate_parked_total: counter,
     #[describe("Time one native block build's transaction iterator spent advancing past held resting validity transactions, in seconds")]
     resting_predicate_hold_duration: histogram,
-    #[describe("Resting validity transactions whose predicates matched when evaluated in shadow mode")]
-    resting_predicate_shadow_mismatches_total: counter,
     #[describe("Of the parked resting validity transactions, those carried over from an earlier block")]
     resting_predicate_carried_parked_total: counter,
     #[describe("Duration of carrying resting validity transactions into a block build, on the build path before the selection loop, in seconds")]
@@ -99,7 +101,7 @@ base_metrics::define_metrics! {
     #[describe("Per-block EIP-1559 base-fee revenue in wei, segmented by flow")]
     #[label(flow)]
     base_fee_revenue_wei: histogram,
-    #[describe("Per-block EIP-8130 coinbase-tip revenue in wei, segmented by flow")]
+    #[describe("Per-block Base transaction coinbase-tip revenue in wei, segmented by flow")]
     #[label(flow)]
     coinbase_tip_revenue_wei: histogram,
     #[describe(
@@ -108,6 +110,18 @@ base_metrics::define_metrics! {
     #[label(name = "flow", default = ["standard", "validity"])]
     #[label(name = "bid", default = ["coinbase_tip", "priority_fee"])]
     tip_per_gas: histogram,
+    #[describe(
+        "Time to build one block from the transaction pool in the native payload builder in seconds"
+    )]
+    native_payload_build_duration: histogram,
+    #[describe(
+        "Time spent applying pre-execution changes and executing transactions in one native payload build in seconds"
+    )]
+    native_payload_execution_duration: histogram,
+    #[describe(
+        "Time from the end of transaction execution until the native payload is sealed, including the state root, in seconds"
+    )]
+    native_payload_state_root_duration: histogram,
     #[describe(
         "Frozen-payload hints published for the consensus layer, by whether a receiver was subscribed"
     )]
@@ -194,12 +208,93 @@ impl ValidityMetrics {
         Self::resting_predicate_sweep_wait_timeouts_total().increment(1);
     }
 
-    /// Records validity-predicate index bucket wakeups and depth distribution for one build.
+    /// Records validity-predicate index bucket wakeups, bucket count, and max depth for one build.
     pub fn record_predicate_index_diagnostics<T>(wakeups: u64, index: &ParkedPredicateIndex<T>) {
+        let (count, max_depth) = index.bucket_stats();
         Self::predicate_bucket_wakeups().record(wakeups as f64);
-        for depth in index.bucket_depths() {
-            Self::predicate_bucket_depth().record(depth as f64);
+        Self::predicate_buckets().record(count as f64);
+        Self::predicate_bucket_max_depth().record(max_depth as f64);
+    }
+}
+
+#[cfg(feature = "metrics")]
+type CounterHandle = metrics::Counter;
+#[cfg(not(feature = "metrics"))]
+type CounterHandle = base_metrics::NoopMetric;
+
+/// `outcome` label of `validity_predicate_evaluations_total` recorded by the native build loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidityEvaluationOutcome {
+    /// Primary scan: every predicate held.
+    Matched,
+    /// Primary scan: a predicate did not hold.
+    NotSatisfied,
+    /// Primary scan: reading predicate state failed.
+    ReadError,
+    /// Primary scan: deferred unevaluated because the evaluation budget was exhausted.
+    BudgetExhausted,
+    /// Primary scan: a predicate can no longer be satisfied (native builder).
+    Expired,
+    /// Rescan: every predicate held.
+    RescanMatched,
+    /// Rescan: a predicate did not hold.
+    RescanNotSatisfied,
+    /// Rescan: reading predicate state failed.
+    RescanReadError,
+    /// Rescan: left parked unevaluated because the evaluation budget was exhausted.
+    RescanBudgetExhausted,
+}
+
+impl ValidityEvaluationOutcome {
+    /// Every variant in declaration order; its length sizes [`ValidityEvaluationCounters`].
+    const ALL: [Self; 9] = [
+        Self::Matched,
+        Self::NotSatisfied,
+        Self::ReadError,
+        Self::BudgetExhausted,
+        Self::Expired,
+        Self::RescanMatched,
+        Self::RescanNotSatisfied,
+        Self::RescanReadError,
+        Self::RescanBudgetExhausted,
+    ];
+    const COUNT: usize = Self::ALL.len();
+
+    /// Returns the label value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::NotSatisfied => "not_satisfied",
+            Self::ReadError => "read_error",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::Expired => "expired",
+            Self::RescanMatched => "rescan_matched",
+            Self::RescanNotSatisfied => "rescan_not_satisfied",
+            Self::RescanReadError => "rescan_read_error",
+            Self::RescanBudgetExhausted => "rescan_budget_exhausted",
         }
+    }
+}
+
+/// `validity_predicate_evaluations_total` handles, resolved on first increment of each outcome.
+///
+/// Resolving lazily keeps the exported series identical to incrementing through
+/// [`ValidityMetrics::validity_predicate_evaluations_total`]: an outcome's series appears only
+/// once it is first counted. Handles bind to the recorder active when resolved, so keep an
+/// instance for one build loop rather than caching it process-wide.
+#[derive(Debug, Default)]
+pub struct ValidityEvaluationCounters {
+    handles: [Option<CounterHandle>; ValidityEvaluationOutcome::COUNT],
+}
+
+impl ValidityEvaluationCounters {
+    /// Adds `count` evaluations with `outcome`.
+    pub fn increment(&mut self, outcome: ValidityEvaluationOutcome, count: u64) {
+        self.handles[outcome as usize]
+            .get_or_insert_with(|| {
+                ValidityMetrics::validity_predicate_evaluations_total(outcome.as_str())
+            })
+            .increment(count);
     }
 }
 
@@ -219,6 +314,14 @@ impl BuilderMetrics {
         Self::base_fee_revenue_wei(FLOW_VALIDITY).record(tracker.validity.base_fees_f64());
         Self::coinbase_tip_revenue_wei(FLOW_STANDARD).record(tracker.standard.coinbase_tips_f64());
         Self::coinbase_tip_revenue_wei(FLOW_VALIDITY).record(tracker.validity.coinbase_tips_f64());
+    }
+
+    /// Records the execution and total duration of one native payload build.
+    pub fn record_native_build(execution: Duration, total: Duration) {
+        Self::native_payload_build_duration().record(total.as_secs_f64());
+        Self::native_payload_execution_duration().record(execution.as_secs_f64());
+        Self::native_payload_state_root_duration()
+            .record(total.saturating_sub(execution).as_secs_f64());
     }
 
     /// Records one frozen-payload hint published for the consensus layer. `delivered` is false
@@ -249,6 +352,7 @@ mod tests {
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;
+    use crate::InclusionTracker;
 
     #[test]
     fn records_predicate_metrics() {
@@ -301,7 +405,38 @@ mod tests {
         assert!(rendered.contains("base_builder_predicate_slots_loaded_total_sum 1"));
         assert!(rendered.contains("base_builder_predicate_slots_loaded_unique_sum 1"));
         assert!(rendered.contains("base_builder_predicate_bucket_wakeups_sum 3"));
-        assert!(rendered.contains("base_builder_predicate_bucket_depth_sum 1"));
+        assert!(rendered.contains("base_builder_predicate_buckets_sum 1"));
+        assert!(rendered.contains("base_builder_predicate_bucket_max_depth_sum 1"));
+    }
+
+    #[test]
+    fn validity_evaluation_counters_export_only_counted_outcomes() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let _counters = ValidityEvaluationCounters::default();
+        });
+        assert!(!handle.render().contains("validity_predicate_evaluations_total"));
+
+        metrics::with_local_recorder(&recorder, || {
+            let mut counters = ValidityEvaluationCounters::default();
+            counters.increment(ValidityEvaluationOutcome::NotSatisfied, 1);
+            counters.increment(ValidityEvaluationOutcome::NotSatisfied, 2);
+        });
+        let expected = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&expected, || {
+            ValidityMetrics::validity_predicate_evaluations_total("not_satisfied").increment(1);
+            ValidityMetrics::validity_predicate_evaluations_total("not_satisfied").increment(2);
+        });
+        let rendered = handle.render();
+        assert_eq!(rendered, expected.handle().render());
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect::<Vec<_>>(),
+            ["base_builder_validity_predicate_evaluations_total{outcome=\"not_satisfied\"} 3"],
+        );
     }
 
     #[test]
@@ -314,5 +449,105 @@ mod tests {
         });
 
         assert!(!handle.render().contains("predicate_accounts_loaded_total"));
+    }
+
+    #[test]
+    fn evaluation_outcome_variants_index_within_counters() {
+        for (index, outcome) in ValidityEvaluationOutcome::ALL.into_iter().enumerate() {
+            assert_eq!(outcome as usize, index);
+        }
+    }
+
+    #[test]
+    fn record_tip_per_gas_tags_flow_and_bid() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            // Standard EIP-1559: flow=standard, bid=priority_fee.
+            BuilderMetrics::record_tip_per_gas(false, false, 10.0);
+            BuilderMetrics::record_tip_per_gas(false, false, 30.0);
+            // Validity without a static tip: flow=validity, bid=priority_fee.
+            BuilderMetrics::record_tip_per_gas(true, false, 50.0);
+            // Base transaction with predicates and a static phase-0 tip.
+            BuilderMetrics::record_tip_per_gas(true, true, 80.0);
+            // Base transaction without predicates, but with a static phase-0 tip.
+            BuilderMetrics::record_tip_per_gas(false, true, 20.0);
+            // Base transaction without a statically-analyzable tip: bid=priority_fee.
+            BuilderMetrics::record_tip_per_gas(false, false, 5.0);
+            BuilderMetrics::record_tip_per_gas(true, false, 15.0);
+        });
+
+        let rendered = handle.render();
+        for expected in [
+            "base_builder_tip_per_gas_count{flow=\"standard\",bid=\"priority_fee\"} 3",
+            "base_builder_tip_per_gas_sum{flow=\"standard\",bid=\"priority_fee\"} 45",
+            "base_builder_tip_per_gas_count{flow=\"validity\",bid=\"priority_fee\"} 2",
+            "base_builder_tip_per_gas_sum{flow=\"validity\",bid=\"priority_fee\"} 65",
+            "base_builder_tip_per_gas_count{flow=\"validity\",bid=\"coinbase_tip\"} 1",
+            "base_builder_tip_per_gas_sum{flow=\"validity\",bid=\"coinbase_tip\"} 80",
+            "base_builder_tip_per_gas_count{flow=\"standard\",bid=\"coinbase_tip\"} 1",
+            "base_builder_tip_per_gas_sum{flow=\"standard\",bid=\"coinbase_tip\"} 20",
+        ] {
+            assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
+        }
+    }
+
+    #[test]
+    fn record_inclusion_emits_per_block_histograms_including_zeros() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let mut tracker = InclusionTracker::default();
+        tracker.record(true, 21_000, 2, 10, U256::from(500));
+        tracker.record(false, 10_000, 4, 10, U256::ZERO);
+        tracker.record(true, 8_000, 9, 10, U256::ZERO);
+
+        metrics::with_local_recorder(&recorder, || {
+            BuilderMetrics::record_inclusion(&tracker);
+        });
+
+        let rendered = handle.render();
+        for expected in [
+            "base_builder_txs_included_per_block_sum{flow=\"standard\"} 1",
+            "base_builder_txs_included_per_block_sum{flow=\"validity\"} 2",
+            "base_builder_tx_gas_used_per_block_sum{flow=\"standard\"} 10000",
+            "base_builder_tx_gas_used_per_block_sum{flow=\"validity\"} 29000",
+            "base_builder_priority_fee_revenue_wei_sum{flow=\"standard\"} 40000",
+            "base_builder_priority_fee_revenue_wei_sum{flow=\"validity\"} 114000",
+            "base_builder_base_fee_revenue_wei_sum{flow=\"standard\"} 100000",
+            "base_builder_base_fee_revenue_wei_sum{flow=\"validity\"} 290000",
+            "base_builder_coinbase_tip_revenue_wei_sum{flow=\"standard\"} 0",
+            "base_builder_coinbase_tip_revenue_wei_sum{flow=\"validity\"} 500",
+        ] {
+            assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
+        }
+    }
+
+    #[test]
+    fn record_inclusion_emits_zero_observations_for_empty_blocks() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            BuilderMetrics::record_inclusion(&InclusionTracker::default());
+        });
+
+        let rendered = handle.render();
+        for metric in [
+            "txs_included_per_block",
+            "tx_gas_used_per_block",
+            "priority_fee_revenue_wei",
+            "base_fee_revenue_wei",
+            "coinbase_tip_revenue_wei",
+        ] {
+            for flow in ["standard", "validity"] {
+                let expected = format!("base_builder_{metric}_count{{flow=\"{flow}\"}} 1");
+                assert!(
+                    rendered.contains(&expected),
+                    "empty blocks must still emit `{expected}`, got: {rendered}"
+                );
+            }
+        }
     }
 }

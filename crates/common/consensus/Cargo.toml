@@ -17,9 +17,8 @@ workspace = true
 # Alloy
 alloy-rlp.workspace = true
 alloy-eips.workspace = true
-alloy-consensus.workspace = true
 alloy-genesis.workspace = true
-alloy-sol-types.workspace = true
+alloy-consensus.workspace = true
 alloy-primitives = { workspace = true, features = ["rlp"] }
 
 # compat
@@ -78,7 +77,6 @@ std = [
 	"alloy-rlp/std",
 	"alloy-rpc-types-eth?/std",
 	"alloy-serde?/std",
-	"alloy-sol-types/std",
 	"base-common-genesis/std",
 	"reth-codecs?/std",
 	"reth-primitives-traits?/std",
@@ -97,6 +95,7 @@ arbitrary = [
 	"alloy-primitives/rand",
 	"alloy-rpc-types-eth?/arbitrary",
 	"alloy-serde?/arbitrary",
+	"base-common-genesis/arbitrary",
 	"dep:arbitrary",
 	"reth-codecs?/arbitrary",
 	"reth-db-api?/arbitrary",
@@ -109,6 +108,7 @@ serde = [
 	"alloy-eips/serde",
 	"alloy-primitives/serde",
 	"alloy-rpc-types-eth?/serde",
+	"base-common-genesis/serde",
 	"bytes?/serde",
 	"dep:alloy-serde",
 	"dep:serde",

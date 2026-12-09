@@ -2,9 +2,9 @@
 //!
 //! [`JournalStorageProvider`] wraps a live alloy-evm [`EvmInternals`] journal and
 //! implements [`PrecompileStorageProvider`] without metering any gas. It exists
-//! for the *enshrined* EIP-8130 execution path, which runs at block-executor
+//! for the *enshrined* Base transaction execution path, which runs at block-executor
 //! level (around, not inside, an EVM call) and meters its own gas via the
-//! EIP-8130 intrinsic schedule. Using the metered [`EvmPrecompileStorageProvider`]
+//! Base transaction intrinsic schedule. Using the metered [`EvmPrecompileStorageProvider`]
 //! there would double-count storage gas.
 //!
 //! Reads and writes go through the same [`EvmInternals`] journal that EVM opcodes
@@ -13,9 +13,9 @@
 //!
 //! [`EvmPrecompileStorageProvider`]: crate::EvmPrecompileStorageProvider
 
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 
-use alloy_evm::EvmInternals;
+use alloy_evm::{EvmInternals, EvmInternalsError};
 use alloy_primitives::{Address, B256, Log, LogData, U256};
 use revm::{
     context::journaled_state::JournalCheckpoint,
@@ -36,9 +36,16 @@ use crate::{
 /// read and write the real EVM journal. All gas accounting methods are no-ops:
 /// [`gas_limit`](PrecompileStorageProvider::gas_limit) reports [`u64::MAX`] and
 /// nothing is ever deducted.
+///
+/// Journal database failures surface to the storage layer as
+/// [`BasePrecompileError::Fatal`], which callers may stringify into a
+/// transaction-level error. The provider therefore also records the first such
+/// failure so the caller can tell a database fault apart from an invalid
+/// transaction via [`take_database_error`](Self::take_database_error).
 #[derive(Debug)]
 pub struct JournalStorageProvider<'a> {
     internals: EvmInternals<'a>,
+    database_error: Option<String>,
     caller: Address,
     block_number: u64,
     timestamp: U256,
@@ -54,7 +61,7 @@ impl<'a> JournalStorageProvider<'a> {
     pub fn new(internals: EvmInternals<'a>, caller: Address) -> Self {
         // Truncating to `u64` is safe: EVM block numbers are bounded far below
         // `u64::MAX` and `block_env().number()` is only `U256` for ABI uniformity.
-        // (Unlike the block *timestamp*, which the EIP-8130 executor converts with
+        // (Unlike the block *timestamp*, which the Base transaction executor converts with
         // a checked `try_into` because it feeds consensus-critical expiry checks,
         // the block number here only backs the `block_number()` getter.)
         let block_number = internals.block_env().number().to::<u64>();
@@ -63,7 +70,31 @@ impl<'a> JournalStorageProvider<'a> {
         let beneficiary = internals.block_env().beneficiary();
         let origin = internals.tx_origin();
 
-        Self { internals, caller, block_number, timestamp, chain_id, beneficiary, origin }
+        Self {
+            internals,
+            database_error: None,
+            caller,
+            block_number,
+            timestamp,
+            chain_id,
+            beneficiary,
+            origin,
+        }
+    }
+
+    /// Takes the first journal database failure observed since construction (or
+    /// the previous take), if any.
+    pub const fn take_database_error(&mut self) -> Option<String> {
+        self.database_error.take()
+    }
+
+    fn database_failure(
+        database_error: &mut Option<String>,
+        error: EvmInternalsError,
+    ) -> BasePrecompileError {
+        let message = error.to_string();
+        database_error.get_or_insert_with(|| message.clone());
+        BasePrecompileError::Fatal(message)
     }
 }
 
@@ -91,7 +122,7 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
     fn set_code(&mut self, address: Address, code: Bytecode) -> Result<()> {
         self.internals
             .set_code(address, code)
-            .map_err(|e| BasePrecompileError::Fatal(e.to_string()))
+            .map_err(|e| Self::database_failure(&mut self.database_error, e))
     }
 
     fn with_account_info(
@@ -106,7 +137,7 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
         let state_load = self
             .internals
             .load_account(address)
-            .map_err(|e| BasePrecompileError::Fatal(e.to_string()))?;
+            .map_err(|e| Self::database_failure(&mut self.database_error, e))?;
         f(&state_load.data.info);
         Ok(())
     }
@@ -117,7 +148,7 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
         let state_load = self
             .internals
             .load_account_code(address)
-            .map_err(|e| BasePrecompileError::Fatal(e.to_string()))?;
+            .map_err(|e| Self::database_failure(&mut self.database_error, e))?;
         let expected_hash = *state_load.data.code_hash();
         let code = state_load.data.code().ok_or_else(|| {
             BasePrecompileError::Fatal(
@@ -133,7 +164,7 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
         let s = self
             .internals
             .sload(address, key)
-            .map_err(|e| BasePrecompileError::Fatal(e.to_string()))?;
+            .map_err(|e| Self::database_failure(&mut self.database_error, e))?;
         Ok(s.data)
     }
 
@@ -151,11 +182,11 @@ impl PrecompileStorageProvider for JournalStorageProvider<'_> {
         // nonce/balance/code. Code-less enshrined system accounts that hold
         // persistent storage (e.g. the 2D `NonceManager`) are instead made
         // EIP-161-non-empty out of band by a one-byte code stub planted at the
-        // Everest transition (see `ensure_eip8130_system_accounts`), so their
+        // Everest transition (see `ensure_base_tx_system_accounts`), so their
         // storage survives end-of-block state clearing without a per-write guard.
         self.internals
             .sstore(address, key, value)
-            .map_err(|e| BasePrecompileError::Fatal(e.to_string()))?;
+            .map_err(|e| Self::database_failure(&mut self.database_error, e))?;
 
         Ok(())
     }
@@ -262,7 +293,7 @@ mod tests {
         assert_eq!(provider.gas_refunded(), 0);
     }
 
-    /// EIP-8130 context publication uses transient writes through this provider;
+    /// Base transaction context publication uses transient writes through this provider;
     /// neither the write nor its backing read may expose opcode gas.
     #[test]
     fn tstore_then_tload_roundtrips_without_gas() {

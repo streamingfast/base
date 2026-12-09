@@ -4,11 +4,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use alloy_genesis::ChainConfig;
 use alloy_primitives::Address;
-use alloy_provider::RootProvider;
 use alloy_transport::{TransportErrorKind, TransportResult};
 use base_common_genesis::RollupConfig;
 use base_common_network::Base;
-use base_consensus_engine::BaseEngineClient;
+use base_consensus_engine::EngineEndpoint;
 use base_consensus_providers::{L1RpcProvider, OnlineBeaconClient};
 use base_consensus_rpc::RpcBuilder;
 use base_upgrade_signal::UpgradeSignalConfig;
@@ -16,7 +15,7 @@ use url::Url;
 
 use crate::{
     EngineConfig, NetworkConfig, RollupNode, SequencerConfig, UpgradeSignalNodeConfig,
-    actors::DerivationDelegateClient, service::node::L1Config,
+    service::node::L1Config,
 };
 
 /// Upgrade signal configuration for the [`RollupNodeBuilder`].
@@ -26,20 +25,6 @@ pub struct UpgradeSignalBuilderConfig {
     pub metrics_config: Option<UpgradeSignalConfig>,
     /// Optional L1 RPC endpoint override for upgrade signal reads.
     pub l1_rpc: Option<Url>,
-}
-
-/// Configuration for Derivation Delegate mode.
-#[derive(Debug, Clone)]
-pub struct DerivationDelegateConfig {
-    /// The L2 consensus layer RPC URL to delegate derivation to.
-    /// This CL must expose the `optimism_syncStatus` RPC endpoint.
-    pub l2_cl_url: Url,
-}
-
-impl Default for DerivationDelegateConfig {
-    fn default() -> Self {
-        Self { l2_cl_url: Url::parse("http://localhost:9545").unwrap() }
-    }
 }
 
 /// The [`L1ConfigBuilder`] is used to construct a [`L1Config`].
@@ -81,9 +66,6 @@ pub struct RollupNodeBuilder {
     pub rpc_config: Option<RpcBuilder>,
     /// The [`SequencerConfig`].
     pub sequencer_config: Option<SequencerConfig>,
-    /// Optional configuration for Derivation Delegate mode.
-    /// When present, the node does not run derivation, instead trusting the configured delegate.
-    pub derivation_delegate_config: Option<DerivationDelegateConfig>,
     /// Override for the finalized-block poll interval.
     ///
     /// When `None`, [`L1Config::default_finalized_poll_interval`] is used to select a
@@ -134,7 +116,6 @@ impl RollupNodeBuilder {
             p2p_config,
             rpc_config,
             sequencer_config: None,
-            derivation_delegate_config: None,
             finalized_poll_interval: None,
             checkpoint_path: None,
             safedb_path: None,
@@ -167,15 +148,6 @@ impl RollupNodeBuilder {
     /// specific interval regardless of chain (e.g. in integration tests).
     pub fn with_finalized_poll_interval(self, interval: Duration) -> Self {
         Self { finalized_poll_interval: Some(interval), ..self }
-    }
-
-    /// Sets the Derivation Delegate configuration, trusting the configured delegate for safe head
-    /// updates.
-    pub fn with_derivation_delegate_config(
-        self,
-        derivation_delegate_config: Option<DerivationDelegateConfig>,
-    ) -> Self {
-        Self { derivation_delegate_config, ..self }
     }
 
     /// Enables persistent safe head tracking by setting the path to the redb database file.
@@ -231,11 +203,11 @@ impl RollupNodeBuilder {
             l1_config.engine_provider.clone()
         };
 
-        let l2_provider_url = Self::derivation_l2_provider_url(self.engine_config.l2_url.clone());
-        let l2_provider = BaseEngineClient::<RootProvider, RootProvider<Base>>::rpc_client::<Base>(
-            l2_provider_url,
-            self.engine_config.l2_jwt_secret,
-        )
+        let l2_provider = match self.engine_config.l2_endpoint.clone() {
+            EngineEndpoint::Url(url) => EngineEndpoint::Url(Self::derivation_l2_provider_url(url)),
+            in_memory @ EngineEndpoint::InMemory { .. } => in_memory,
+        }
+        .connect::<Base>(self.engine_config.l2_jwt_secret)
         .await?;
 
         let rollup_config = Arc::new(self.config);
@@ -244,12 +216,6 @@ impl RollupNodeBuilder {
         });
 
         let p2p_config = self.p2p_config;
-
-        let derivation_delegate_provider = self.derivation_delegate_config.as_ref().map(|config| {
-            DerivationDelegateClient::new(config.l2_cl_url.clone()).expect(
-                "Failed to create Derivation Delegate provider despite config being present",
-            )
-        });
 
         let upgrade_signal_config = self
             .upgrade_signal_config
@@ -276,7 +242,6 @@ impl RollupNodeBuilder {
             rpc_builder: self.rpc_config,
             p2p_config,
             sequencer_config,
-            derivation_delegate_provider,
             checkpoint_path,
             safedb_path: self.safedb_path,
             upgrade_signal_config,
@@ -324,7 +289,7 @@ mod tests {
         };
         let engine_config = EngineConfig {
             config: Arc::new(rollup_config.clone()),
-            l2_url,
+            l2_endpoint: EngineEndpoint::Url(l2_url),
             l2_jwt_secret: JwtSecret::random(),
             l1_url: Url::parse("http://127.0.0.1:8545").unwrap(),
             l1_rpc_timeout: base_consensus_providers::L1_RPC_TIMEOUT,
@@ -375,7 +340,10 @@ mod tests {
         let rollup_node =
             test_builder(Url::parse("ws://127.0.0.1:8551").unwrap()).build().await.unwrap();
 
-        assert_eq!(rollup_node.engine_config.l2_url.scheme(), "ws");
+        assert!(matches!(
+            rollup_node.engine_config.l2_endpoint,
+            EngineEndpoint::Url(ref url) if url.scheme() == "ws"
+        ));
     }
 
     #[tokio::test]

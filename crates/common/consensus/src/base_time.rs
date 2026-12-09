@@ -2,13 +2,80 @@
 
 use alloc::vec::Vec;
 
-use alloy_primitives::{Bytes, Sealable, Sealed, TxKind, U256};
+use alloy_consensus::Transaction;
+use alloy_primitives::{
+    Address, B256, Bytes, Sealable, Sealed, TxKind, U256, address, b256, hex, uint,
+};
 use base_common_genesis::{DenimTimestampSchedule, RollupConfig};
 
 use crate::{
     BaseTimeDepositSource, BaseTransaction, DepositSourceDomain, Predeploys,
     REGOLITH_SYSTEM_TX_GAS, SystemAddresses, TxDeposit,
 };
+
+/// `BaseTime` predeploy artifacts, storage layout, selectors, and decoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BaseTimePredeploy;
+
+impl BaseTimePredeploy {
+    /// The code-namespace address used by the canonical `BaseTime` proxy.
+    pub const IMPLEMENTATION_ADDRESS: Address =
+        address!("0xc0D3C0d3C0d3C0D3c0d3C0d3c0D3C0d3c0d30030");
+
+    /// The expected hash of the canonical `BaseTime` runtime bytecode.
+    pub const IMPLEMENTATION_CODE_HASH: B256 =
+        b256!("0x9c4c8a497a69d0b8f2ba67be0bee7a1373186055978c3be6ec3068e0ec27f32a");
+
+    /// The expected hash of the canonical predeploy proxy runtime bytecode.
+    pub const PROXY_CODE_HASH: B256 =
+        b256!("0xfa8c9db6c6cab7108dea276f4cd09d575674eb0852c0fa3187e59e98ef977998");
+
+    /// The EIP-1967 proxy implementation slot.
+    pub const IMPLEMENTATION_SLOT: U256 =
+        uint!(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc_U256);
+
+    /// The EIP-1967 proxy admin slot.
+    pub const ADMIN_SLOT: U256 =
+        uint!(0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103_U256);
+
+    /// The selector of `setTimestampMillisPart(uint16)`.
+    pub const SET_TIMESTAMP_MILLIS_PART_SELECTOR: [u8; 4] = hex!("86bdf394");
+
+    /// The selector of `timestampMillisPart()`.
+    pub const TIMESTAMP_MILLIS_PART_SELECTOR: [u8; 4] = hex!("7b2fea99");
+
+    /// The selector of `timestampMs()`.
+    pub const TIMESTAMP_MS_SELECTOR: [u8; 4] = hex!("5745a677");
+
+    /// The slot that stores the `timestamp_millis_part` value.
+    pub const TIMESTAMP_MILLIS_PART_SLOT: U256 = uint!(0_U256);
+
+    /// Byte offset within the 32-byte storage slot of the packed `uint16` value.
+    pub const TIMESTAMP_MILLIS_PART_OFFSET: usize = 30;
+
+    /// Returns the canonical `BaseTime` runtime bytecode from `base/contracts` commit `4848ec70`.
+    pub fn implementation_bytecode() -> Bytes {
+        hex::decode(include_str!("bytecode/base-time.hex").trim())
+            .expect("BaseTime runtime artifact must be valid hex")
+            .into()
+    }
+
+    /// Returns the canonical predeploy proxy runtime from `base/contracts` commit `4848ec70`.
+    pub fn proxy_bytecode() -> Bytes {
+        hex::decode(include_str!("bytecode/proxy.hex").trim())
+            .expect("proxy runtime artifact must be valid hex")
+            .into()
+    }
+
+    /// Decodes the packed low `uint16` millisecond component from a storage word.
+    pub const fn decode_timestamp_millis_part(value: U256) -> u16 {
+        let slot = value.to_be_bytes::<32>();
+        u16::from_be_bytes([
+            slot[Self::TIMESTAMP_MILLIS_PART_OFFSET],
+            slot[Self::TIMESTAMP_MILLIS_PART_OFFSET + 1],
+        ])
+    }
+}
 
 /// Versioned calldata for the `BaseTime` metadata deposit.
 ///
@@ -117,6 +184,21 @@ impl BaseTimeUpdateTx {
         Ok(timestamp.wrapping_mul(1_000).wrapping_add(u64::from(base_time.timestamp_millis_part())))
     }
 
+    /// Decodes a block's timestamp in milliseconds from the `BaseTime` update
+    /// calldata at `tx[1]`, for callers that hold only generic transactions.
+    ///
+    /// Unlike [`Self::extract_timestamp_ms`], this does not check that `tx[1]` is
+    /// the system deposit, so only pass blocks consensus has already accepted as
+    /// Denim blocks. Returns `None` when `tx[1]` is not a `BaseTime` update.
+    pub fn decode_timestamp_ms<T: Transaction>(transactions: &[T], timestamp: u64) -> Option<u64> {
+        let update = Self::decode_calldata(transactions.get(1)?.input()).ok()?;
+        Some(
+            timestamp
+                .saturating_mul(1_000)
+                .saturating_add(u64::from(update.timestamp_millis_part())),
+        )
+    }
+
     /// Validates a Denim block's timestamp against the absolute rollup schedule.
     pub fn validate_block_timestamp<T: BaseTransaction>(
         rollup_config: &RollupConfig,
@@ -137,7 +219,7 @@ impl BaseTimeUpdateTx {
         block_number: u64,
         timestamp: u64,
     ) -> Result<(), BaseTimeScheduleError> {
-        if !schedule.is_denim_active_at_block(block_number) {
+        if !schedule.is_subsecond_active_at_block(block_number) {
             return Ok(());
         }
 
@@ -309,7 +391,7 @@ pub enum BaseTimeScheduleError {
 mod tests {
     use alloy_consensus::{Sealable, TxLegacy};
     use alloy_primitives::{Address, B256, Signature, TxKind, U256};
-    use base_common_genesis::{BaseUpgradeConfig, ChainGenesis, RollupConfig, UpgradeConfig};
+    use rstest::rstest;
 
     use super::{
         BaseTimeMetadataError, BaseTimeScheduleError, BaseTimeUpdateDecodeError,
@@ -317,7 +399,7 @@ mod tests {
     };
     use crate::{
         BaseTransactionSigned, BaseTypedTransaction, Predeploys, REGOLITH_SYSTEM_TX_GAS,
-        SystemAddresses, TxDeposit,
+        SystemAddresses, TxDeposit, test_utils::denim_rollup_config,
     };
 
     fn base_time_deposit(block_number: u64, timestamp_millis_part: u16) -> TxDeposit {
@@ -419,16 +501,22 @@ mod tests {
     }
 
     #[test]
+    fn decodes_timestamp_ms_from_the_base_time_update_calldata() {
+        let denim: Vec<BaseTransactionSigned> = vec![
+            TxDeposit::default().seal_slow().into(),
+            base_time_deposit(9, 600).seal_slow().into(),
+        ];
+        let pre_denim: Vec<BaseTransactionSigned> =
+            vec![TxDeposit::default().seal_slow().into(), user_transaction()];
+
+        assert_eq!(BaseTimeUpdateTx::decode_timestamp_ms(&denim, 42), Some(42_600));
+        assert_eq!(BaseTimeUpdateTx::decode_timestamp_ms(&pre_denim, 42), None);
+        assert_eq!(BaseTimeUpdateTx::decode_timestamp_ms(&denim[..1], 42), None);
+    }
+
+    #[test]
     fn validates_denim_block_timestamp_against_absolute_schedule() {
-        let config = RollupConfig {
-            genesis: ChainGenesis { l2_time: 10, ..Default::default() },
-            block_time: 2,
-            upgrades: UpgradeConfig {
-                base: BaseUpgradeConfig { denim: Some(14), ..Default::default() },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let config = denim_rollup_config();
         let transactions = |block_number, millis_part| -> Vec<BaseTransactionSigned> {
             vec![
                 TxDeposit::default().seal_slow().into(),
@@ -464,15 +552,7 @@ mod tests {
 
     #[test]
     fn skips_schedule_validation_before_denim() {
-        let config = RollupConfig {
-            genesis: ChainGenesis { l2_time: 10, ..Default::default() },
-            block_time: 2,
-            upgrades: UpgradeConfig {
-                base: BaseUpgradeConfig { denim: Some(14), ..Default::default() },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let config = denim_rollup_config();
 
         assert_eq!(
             BaseTimeUpdateTx::validate_block_timestamp::<BaseTransactionSigned>(
@@ -504,98 +584,64 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_invalid_base_time_deposit_envelope() {
+    #[rstest]
+    #[case::source_hash(
+        |d: &mut TxDeposit| d.source_hash = B256::ZERO,
+        BaseTimeMetadataError::InvalidSourceHash,
+    )]
+    #[case::sender(|d: &mut TxDeposit| d.from = Address::ZERO, BaseTimeMetadataError::InvalidSender)]
+    #[case::recipient(
+        |d: &mut TxDeposit| d.to = TxKind::Call(Address::ZERO),
+        BaseTimeMetadataError::InvalidRecipient,
+    )]
+    #[case::mint(|d: &mut TxDeposit| d.mint = 1, BaseTimeMetadataError::NonZeroMint)]
+    #[case::value(
+        |d: &mut TxDeposit| d.value = U256::from(1),
+        BaseTimeMetadataError::NonZeroValue,
+    )]
+    #[case::gas_limit(|d: &mut TxDeposit| d.gas_limit -= 1, BaseTimeMetadataError::InvalidGasLimit)]
+    #[case::system_transaction(
+        |d: &mut TxDeposit| d.is_system_transaction = true,
+        BaseTimeMetadataError::SystemTransaction,
+    )]
+    #[case::selector(
+        |d: &mut TxDeposit| {
+            let mut input = d.input.to_vec();
+            input[0] ^= 0xff;
+            d.input = input.into();
+        },
+        BaseTimeMetadataError::InvalidCalldata(BaseTimeUpdateDecodeError::InvalidSelector),
+    )]
+    #[case::millis_part(
+        |d: &mut TxDeposit| {
+            let mut input = d.input.to_vec();
+            input[34..].copy_from_slice(&100_u16.to_be_bytes());
+            d.input = input.into();
+        },
+        BaseTimeMetadataError::InvalidCalldata(
+            BaseTimeUpdateDecodeError::InvalidTimestampMillisPart(
+                BaseTimeUpdateError::InvalidTimestampMillisPart(100)
+            )
+        ),
+    )]
+    #[case::truncated_selector(
+        |d: &mut TxDeposit| d.input = d.input[..3].to_vec().into(),
+        BaseTimeMetadataError::InvalidCalldata(BaseTimeUpdateDecodeError::MissingSelector),
+    )]
+    #[case::trailing_byte(
+        |d: &mut TxDeposit| {
+            let mut input = d.input.to_vec();
+            input.push(0);
+            d.input = input.into();
+        },
+        BaseTimeMetadataError::InvalidCalldata(BaseTimeUpdateDecodeError::InvalidLength(36, 37)),
+    )]
+    fn rejects_invalid_base_time_deposit(
+        #[case] mutate: fn(&mut TxDeposit),
+        #[case] expected: BaseTimeMetadataError,
+    ) {
         let mut deposit = base_time_deposit(9, 600);
-        deposit.source_hash = B256::ZERO;
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidSourceHash)
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        deposit.from = Address::ZERO;
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidSender)
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        deposit.to = TxKind::Call(Address::ZERO);
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidRecipient)
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        deposit.mint = 1;
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::NonZeroMint)
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        deposit.value = U256::from(1);
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::NonZeroValue)
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        deposit.gas_limit -= 1;
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidGasLimit)
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        deposit.is_system_transaction = true;
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::SystemTransaction)
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_base_time_deposit_calldata() {
-        let mut deposit = base_time_deposit(9, 600);
-        let mut input = deposit.input.to_vec();
-        input[0] ^= 0xff;
-        deposit.input = input.into();
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidCalldata(BaseTimeUpdateDecodeError::InvalidSelector))
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        let mut input = deposit.input.to_vec();
-        input[34..].copy_from_slice(&100_u16.to_be_bytes());
-        deposit.input = input.into();
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidCalldata(
-                BaseTimeUpdateDecodeError::InvalidTimestampMillisPart(
-                    BaseTimeUpdateError::InvalidTimestampMillisPart(100)
-                )
-            ))
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        deposit.input = deposit.input[..3].to_vec().into();
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidCalldata(BaseTimeUpdateDecodeError::MissingSelector))
-        );
-
-        let mut deposit = base_time_deposit(9, 600);
-        let mut input = deposit.input.to_vec();
-        input.push(0);
-        deposit.input = input.into();
-        assert_eq!(
-            BaseTimeUpdateTx::validate_deposit(&deposit, 9),
-            Err(BaseTimeMetadataError::InvalidCalldata(BaseTimeUpdateDecodeError::InvalidLength(
-                36, 37
-            )))
-        );
+        mutate(&mut deposit);
+        assert_eq!(BaseTimeUpdateTx::validate_deposit(&deposit, 9), Err(expected));
     }
 }

@@ -2,20 +2,20 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use alloy_network::Ethereum;
 use alloy_primitives::{Address, TxHash, U256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types::BlockNumberOrTag;
 use alloy_signer_local::PrivateKeySigner;
+use base_common_consensus::TxBaseConstants;
 use base_common_network::Base;
-use base_tx_manager::NonceManager;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::{
     sync::{mpsc, watch},
@@ -25,19 +25,19 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::{
-    BlockPulse, BlockWatcher, CanonicalHeadWatcher, DisplaySnapshot, FlashblockWatcher, GasPricer,
+    BlockPulse, BlockWatcher, CanonicalHeadWatcher, DisplaySnapshot, GasEstimate, GasPricer,
     InclusionPulse, InclusionSource, LoadRunner, LoadTestDisplay, LoadTestStage,
     PipelineStartConfig, PreparedTransaction, PresignBuffer, QueuedSubmitFailures, ResultsTracker,
-    SignedBatch, SignedTransaction, SubmissionPipeline, SubmitEvent, TxType, ValidityRouter,
+    SignedBatch, SignedTransaction, SubmissionPipeline, SubmitCohort, SubmitEvent, TxType,
+    ValidityRouter,
 };
 use crate::{
     BaselineError, Result,
     metrics::{MetricsCollector, MetricsSummary, PacingCycleObservation, PacingCycleSource},
     rpc::{BaseFeeExt, QueryProvider},
-    workload::{KeyStream, SeededRng, WorkloadGenerator},
+    workload::{KeyStream, SeededRng, SelectedPayload, WorkloadGenerator},
 };
 
-const NONCE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const SUBMIT_WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(12);
 const PENDING_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(200);
@@ -53,6 +53,10 @@ const CONFIRMATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(200);
 const DRAIN_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 const SIGNED_BATCH_SIZE: usize = 200;
 const PRESIGN_CHANNEL_BUFFER: usize = 2;
+/// Multiple of the target rate a steady-submission cycle may send over the time since the previous
+/// cycle: late cycles still catch up, while a backlog left by a stall drains at twice the target
+/// rate rather than in one burst.
+const STEADY_CATCHUP_RATE: u128 = 2;
 const IDLE_SLEEP: Duration = Duration::from_millis(10);
 const PRESIGN_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 const PREFILL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -81,6 +85,9 @@ struct SignedSender {
 #[derive(Debug)]
 struct PresignProducerState {
     generator: WorkloadGenerator,
+    /// Fixed payload for the validity priority-lead cohort, built once per run. `None` keeps
+    /// the lead cohort on the weighted mix.
+    lead_payload: Option<SelectedPayload>,
     recipient_keys: Option<KeyStream>,
     recipient_rng: SeededRng,
 }
@@ -92,13 +99,12 @@ struct PresignConfig {
     /// rejection so stale signed chunks cannot be enqueued after a nonce resync.
     sender_generations: Vec<u64>,
     signers: Arc<HashMap<Address, PrivateKeySigner>>,
-    nonce_managers: Arc<HashMap<Address, NonceManager<RootProvider<Ethereum>>>>,
     chain_id: u64,
     base_fee_rx: watch::Receiver<u128>,
     max_gas_price: u128,
     validity_priority_lead_multiplier: u128,
     validity_priority_fee_divisor: u128,
-    estimated_gas: u64,
+    gas_estimate: GasEstimate,
     fresh_recipient_ratio: f64,
     signed_chunk_tx: mpsc::Sender<Vec<PresignedSenderBatch>>,
     nonce_reset_rx: mpsc::Receiver<SenderNonceReset>,
@@ -126,6 +132,8 @@ struct SenderNonceReset {
 struct EnqueueProgress {
     presigned_generated: u64,
     offered_gas: u128,
+    /// When the previous refill cycle ran.
+    last_cycle_at: Option<Instant>,
 }
 
 /// Live TUI / snapshot updates while the enqueue loop owns the collector.
@@ -158,7 +166,6 @@ impl EnqueueProgressDisplay<'_> {
         collector.sample_throughput(elapsed);
 
         let (p50, p99) = collector.rolling_p50_p99();
-        let (flashblocks_p50, flashblocks_p99) = collector.rolling_flashblocks_p50_p99();
         if should_log {
             info!(
                 stage = self.stage.as_str(),
@@ -193,8 +200,6 @@ impl EnqueueProgressDisplay<'_> {
             target_gps: self.target_gps,
             p50_latency: p50,
             p99_latency: p99,
-            flashblocks_p50_latency: flashblocks_p50,
-            flashblocks_p99_latency: flashblocks_p99,
             gas_price_gwei: self.gas_price_gwei,
         };
         if let Some(display) = self.display {
@@ -221,7 +226,7 @@ struct PresignEnqueueState<'a> {
     sender_indices: &'a HashMap<Address, usize>,
     buffer: &'a mut PresignBuffer,
     progress: &'a mut EnqueueProgress,
-    base_fee_tx: &'a watch::Sender<u128>,
+    gas_estimate: &'a GasEstimate,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,6 +234,8 @@ struct BlockAlignedEnqueueConfig {
     controller: MempoolDepthController,
     fallback_block_gas_limit: u64,
     block_time: Duration,
+    /// Fixed refill cadence that replaces block-driven refills (`steady_submission_interval`).
+    steady_submission_interval: Option<Duration>,
     presign_target_gas: u128,
     max_in_flight_per_sender: usize,
     max_total_in_flight: usize,
@@ -305,21 +312,27 @@ pub struct InjectPlan {
     pub desired_gas: u128,
     /// Current submitted-but-unconfirmed gas.
     pub depth_gas: u128,
-    /// One-block gas floor.
+    /// One-block gas floor, extended by canonical confirmation latency for rate targets.
     pub floor_gas: u128,
-    /// Two-block gas ceiling.
+    /// Twice-floor gas ceiling, subject to the separate sender capacity limit.
     pub ceiling_gas: u128,
     /// Constraint that determined the plan.
     pub limited_by: InjectLimit,
 }
 
-/// Pure controller that keeps one to two blocks of gas in the mempool.
+/// Pure controller that keeps a bounded gas inventory sized for canonical confirmation latency.
 #[derive(Debug, Clone, Copy)]
 pub struct MempoolDepthController {
+    confirmation_latency: Duration,
     target_gps: Option<u64>,
     block_time: Duration,
     capacity_gas: u128,
     measurement_started_at: Instant,
+    /// Steady submission interval: send the rate budget each cycle instead of refilling to a
+    /// depth target.
+    steady_interval: Option<Duration>,
+    /// When the previous refill cycle ran; bounds a steady cycle's catch-up.
+    previous_cycle_at: Option<Instant>,
 }
 
 impl MempoolDepthController {
@@ -330,7 +343,43 @@ impl MempoolDepthController {
         capacity_gas: u128,
         measurement_started_at: Instant,
     ) -> Self {
-        Self { target_gps, block_time, capacity_gas, measurement_started_at }
+        Self {
+            target_gps,
+            block_time,
+            capacity_gas,
+            measurement_started_at,
+            confirmation_latency: Duration::ZERO,
+            steady_interval: None,
+            previous_cycle_at: None,
+        }
+    }
+
+    /// With a target rate, ignores the depth target so each cycle sends the gas due since the
+    /// last one. The ceiling and sender capacity still bound what is in flight, and each cycle
+    /// sends at most [`STEADY_CATCHUP_RATE`] times the gas due over the time since the previous
+    /// cycle (one interval for the first), so a backlog left by a stall drains at a bounded rate
+    /// instead of in one burst.
+    pub const fn with_steady_submission(mut self, interval: Option<Duration>) -> Self {
+        self.steady_interval = interval;
+        self
+    }
+
+    /// Records when the previous refill cycle ran, for the steady catch-up bound.
+    pub const fn with_previous_cycle(mut self, previous_cycle_at: Option<Instant>) -> Self {
+        self.previous_cycle_at = previous_cycle_at;
+        self
+    }
+
+    /// Replaces the sender capacity gas, for when the per-transaction gas estimate changes.
+    pub const fn with_capacity_gas(mut self, capacity_gas: u128) -> Self {
+        self.capacity_gas = capacity_gas;
+        self
+    }
+
+    /// Uses canonical confirmation latency to budget a bounded in-flight window.
+    pub const fn with_confirmation_latency(mut self, latency: Duration) -> Self {
+        self.confirmation_latency = latency;
+        self
     }
 
     /// Computes the gas to inject without performing I/O or reading a clock.
@@ -351,6 +400,19 @@ impl MempoolDepthController {
                     .min(u128::from(block_gas_limit))
             },
         );
+        // Canonical observation can lag multiple short blocks. Reserve one extra block of
+        // margin, but never grow the latency allowance beyond ten seconds of target load.
+        let floor_gas = self.target_gps.map_or(floor_gas, |target_gps| {
+            let horizon = self
+                .confirmation_latency
+                .saturating_add(self.block_time)
+                .min(Duration::from_secs(10));
+            floor_gas.max(
+                u128::from(target_gps)
+                    .saturating_mul(horizon.as_nanos())
+                    .div_ceil(Duration::from_secs(1).as_nanos()),
+            )
+        });
         let ceiling_gas = floor_gas.saturating_mul(2);
         let catchup = self.target_gps.map_or(floor_gas, |target_gps| {
             let cumulative_target = u128::from(target_gps)
@@ -360,7 +422,11 @@ impl MempoolDepthController {
                 .div_ceil(Duration::from_secs(1).as_nanos());
             cumulative_target.saturating_sub(confirmed_gas).min(floor_gas)
         });
-        let desired_gas = floor_gas.saturating_add(catchup).min(ceiling_gas);
+        let desired_gas = if self.steady_interval.is_some() && self.target_gps.is_some() {
+            ceiling_gas
+        } else {
+            floor_gas.saturating_add(catchup).min(ceiling_gas)
+        };
         let wanted = desired_gas.saturating_sub(depth_gas);
         let capacity_headroom = self.capacity_gas.saturating_sub(depth_gas);
         let rate_headroom = self.target_gps.map_or(u128::MAX, |target_gps| {
@@ -371,6 +437,20 @@ impl MempoolDepthController {
                 .div_ceil(Duration::from_secs(1).as_nanos())
                 .saturating_sub(offered_gas)
         });
+        let rate_headroom = match (self.steady_interval, self.target_gps) {
+            (Some(interval), Some(target_gps)) => {
+                let window = self
+                    .previous_cycle_at
+                    .map_or(interval, |previous| now.saturating_duration_since(previous));
+                rate_headroom.min(
+                    u128::from(target_gps)
+                        .saturating_mul(window.as_nanos())
+                        .saturating_mul(STEADY_CATCHUP_RATE)
+                        .div_ceil(Duration::from_secs(1).as_nanos()),
+                )
+            }
+            _ => rate_headroom,
+        };
         let inject_gas = wanted.min(capacity_headroom).min(rate_headroom);
         let limited_by = if wanted == 0 {
             InjectLimit::Nothing
@@ -410,6 +490,9 @@ impl LoadRunner {
 
     /// Runs the load test and returns metrics summary.
     pub async fn run(&mut self) -> Result<MetricsSummary> {
+        if self.stop.is_cancelled() {
+            return Err(BaselineError::Transaction("stopped before the load test started".into()));
+        }
         if self.b20_run_salt.is_none()
             && self.config.transactions.iter().any(|t| matches!(t.tx_type, TxType::B20))
         {
@@ -417,25 +500,17 @@ impl LoadRunner {
                 "b20 run salt not set; call prepare_payloads before run".into(),
             ));
         }
+        self.derive_reverse_swap_amounts().await?;
 
         self.collector.reset();
-        self.stop_flag.store(false, Ordering::SeqCst);
         self.cancel_token = CancellationToken::new();
 
         self.base_fee = self.client.get_base_fee().await?;
         info!(base_fee = self.base_fee, "fetched current base fee");
+        let (base_fee_tx, base_fee_rx) = watch::channel(self.base_fee);
 
         if !self.validity_router.is_disabled() {
             self.probe_validity_endpoint().await?;
-        }
-
-        for account in self.accounts.accounts() {
-            if !self.nonce_managers.contains_key(&account.address) {
-                let provider = RootProvider::<Ethereum>::new_http(self.config.query_rpc.clone());
-                let nonce_manager = NonceManager::new(provider, account.address, NONCE_RPC_TIMEOUT)
-                    .with_pending_tag();
-                Arc::make_mut(&mut self.nonce_managers).insert(account.address, nonce_manager);
-            }
         }
 
         const SUBMIT_CHANNEL_BUFFER: usize = 32_768;
@@ -446,8 +521,7 @@ impl LoadRunner {
         const INCLUSION_PULSE_BUFFER: usize = 1_024;
         let (inclusion_pulse_tx, mut inclusion_pulse_rx) =
             mpsc::channel::<InclusionPulse>(INCLUSION_PULSE_BUFFER);
-        let results_tracker =
-            ResultsTracker::new_with_pulse_sender(&sender_addresses, inclusion_pulse_tx.clone());
+        let results_tracker = ResultsTracker::new(&sender_addresses);
 
         let receipt_provider = RootProvider::<Base>::new_http(self.config.query_rpc.clone());
         let watcher_cancel = self.cancel_token.child_token();
@@ -458,6 +532,7 @@ impl LoadRunner {
                 results_tracker.clone(),
                 self.config.block_time,
                 inclusion_pulse_tx.clone(),
+                base_fee_tx,
                 watcher_cancel.clone(),
             )
             .start(),
@@ -466,32 +541,20 @@ impl LoadRunner {
             CanonicalHeadWatcher::new(ws_url, results_tracker.clone(), watcher_cancel.clone())
                 .start()
         });
-        let flashblock_watcher_task = self.config.flashblocks_ws.clone().map(|ws_url| {
-            FlashblockWatcher::new(
-                ws_url,
-                results_tracker.clone(),
-                inclusion_pulse_tx.clone(),
-                watcher_cancel.clone(),
-            )
-            .start()
-        });
         drop(inclusion_pulse_tx);
 
         let max_in_flight_per_sender = self.config.max_in_flight_per_sender;
 
         let initial_avg_gas = self.calibrate_avg_gas().await?;
-        // Seed the collector so live throughput (rolling GPS) and rate-limiter
-        // feedback have a non-zero gas figure before canonical receipt gas lands.
+        let gas_estimate = GasEstimate::new(initial_avg_gas);
+        // Seed the collector so live throughput (rolling GPS) has a non-zero
+        // gas figure before canonical receipt gas lands.
         self.collector.set_estimated_gas(initial_avg_gas);
         let mut start = Instant::now();
         let account_count = self.accounts.len();
 
         info!(
             sender_count = account_count,
-            signer_worker_count = SubmissionPipeline::signer_worker_count(
-                self.submission_batch_rpcs.len(),
-                self.config.max_concurrent_submit_requests,
-            ),
             sender_worker_count = SubmissionPipeline::sender_worker_count(
                 self.submission_batch_rpcs.len(),
                 self.config.max_concurrent_submit_requests,
@@ -510,19 +573,14 @@ impl LoadRunner {
         );
 
         let signers = Arc::clone(&self.signers);
-        let nonce_managers = Arc::clone(&self.nonce_managers);
         let submission_batch_rpcs = Arc::clone(&self.submission_batch_rpcs);
         let mut submission_pipeline = SubmissionPipeline::start(
             signers,
-            nonce_managers,
             submission_batch_rpcs,
             results_tracker.clone(),
             submit_event_tx.clone(),
             PipelineStartConfig {
                 chain_id: self.config.chain_id,
-                max_gas_price: self.config.max_gas_price,
-                validity_priority_lead_multiplier: self.config.validity_priority_lead_multiplier,
-                validity_priority_fee_divisor: self.config.validity_priority_fee_divisor,
                 max_concurrent_submit_requests: self.config.max_concurrent_submit_requests,
                 validity_signing: self.config.validity_signing,
             },
@@ -532,11 +590,6 @@ impl LoadRunner {
             self.accounts.accounts().iter().map(|a| (a.address, 0)).collect();
         let mut rejected_senders = HashSet::new();
         let mut queued_gas = 0u128;
-
-        let mut last_base_fee_refresh = Instant::now();
-        // Refresh once per block so the cached base fee tracks the climb the load
-        // test itself induces; a stale fee mints underwater (unincludable) txs.
-        const BASE_FEE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
         let use_live_display = self.display.as_ref().is_some_and(|d| d.is_active());
 
@@ -567,7 +620,7 @@ impl LoadRunner {
             .map(|(index, address)| (address, index))
             .collect();
         let nonce_initialization_started = Instant::now();
-        let sender_start_nonces = self.sender_start_nonces(&sender_addresses).await?;
+        let sender_start_nonces = Self::pending_nonces(&self.client, &sender_addresses).await?;
         let sender_count = sender_addresses.len();
         info!(
             sender_count,
@@ -626,30 +679,20 @@ impl LoadRunner {
             self.b20_run_salt,
         )?;
         let producer_generator = std::mem::replace(&mut self.generator, replacement_generator);
+        let lead_payload = self
+            .config
+            .validity_priority_lead_payload
+            .as_ref()
+            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, self.b20_run_salt));
         let producer_recipient_keys = self.recipient_keys.take();
         let producer_recipient_rng = std::mem::take(&mut self.recipient_rng);
 
         let (signed_chunk_tx, mut signed_chunk_rx) = mpsc::channel(PRESIGN_CHANNEL_BUFFER);
         let (nonce_reset_tx, nonce_reset_rx) = mpsc::channel(sender_count.max(1));
-        let (base_fee_tx, base_fee_rx) = watch::channel(self.base_fee);
-        let pacing_base_fee_tx = base_fee_tx.clone();
-        let base_fee_client = self.client.clone();
-        let base_fee_cancel = self.cancel_token.clone();
-        let base_fee_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = base_fee_cancel.cancelled() => break,
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {
-                        if let Ok(base_fee) = base_fee_client.get_base_fee().await {
-                            base_fee_tx.send_replace(base_fee);
-                        }
-                    }
-                }
-            }
-        });
         let producer_task = tokio::spawn(Self::stream_presigned_transactions(
             PresignProducerState {
                 generator: producer_generator,
+                lead_payload,
                 recipient_keys: producer_recipient_keys,
                 recipient_rng: producer_recipient_rng,
             },
@@ -658,13 +701,12 @@ impl LoadRunner {
                 sender_next_nonces: sender_start_nonces,
                 sender_generations: vec![0; sender_count],
                 signers: Arc::clone(&self.signers),
-                nonce_managers: Arc::clone(&self.nonce_managers),
                 chain_id: self.config.chain_id,
-                base_fee_rx,
+                base_fee_rx: base_fee_rx.clone(),
                 max_gas_price: self.config.max_gas_price,
                 validity_priority_lead_multiplier: self.config.validity_priority_lead_multiplier,
                 validity_priority_fee_divisor: self.config.validity_priority_fee_divisor,
-                estimated_gas: initial_avg_gas,
+                gas_estimate: gas_estimate.clone(),
                 fresh_recipient_ratio: self.config.fresh_recipient_ratio,
                 signed_chunk_tx,
                 nonce_reset_rx,
@@ -673,7 +715,8 @@ impl LoadRunner {
             },
         ));
 
-        let mut progress = EnqueueProgress { presigned_generated: 0, offered_gas: 0 };
+        let mut progress =
+            EnqueueProgress { presigned_generated: 0, offered_gas: 0, last_cycle_at: None };
         let mut presign_buffer = PresignBuffer::new(sender_count);
 
         if let Some(display) = self.display.as_ref() {
@@ -689,13 +732,13 @@ impl LoadRunner {
                 sender_indices: &sender_indices,
                 buffer: &mut presign_buffer,
                 progress: &mut progress,
-                base_fee_tx: &pacing_base_fee_tx,
+                gas_estimate: &gas_estimate,
             },
             floor_gas.min(u128::from(capacity as u64).saturating_mul(u128::from(initial_avg_gas))),
             max_in_flight_per_sender,
             capacity,
             prefill_deadline,
-            &self.stop_flag,
+            &self.stop,
             &mut EnqueueDrainState {
                 submit_event_rx: &mut submit_event_rx,
                 queued_per_sender: &mut queued_per_sender,
@@ -725,6 +768,7 @@ impl LoadRunner {
             let drain_started = Instant::now();
             while submission_pipeline.pending_batches() > 0
                 && drain_started.elapsed() < SUBMIT_DRAIN_TIMEOUT
+                && !self.stop.is_cancelled()
             {
                 Self::drain_run_events(
                     &mut submit_event_rx,
@@ -798,7 +842,8 @@ impl LoadRunner {
                 self.config.block_time,
                 u128::from(capacity as u64).saturating_mul(u128::from(initial_avg_gas)),
                 start,
-            );
+            )
+            .with_steady_submission(self.config.steady_submission_interval);
             Self::enqueue_block_aligned_transactions(
                 &mut PresignEnqueueState {
                     submission_pipeline: &submission_pipeline,
@@ -808,12 +853,13 @@ impl LoadRunner {
                     sender_indices: &sender_indices,
                     buffer: &mut presign_buffer,
                     progress: &mut progress,
-                    base_fee_tx: &pacing_base_fee_tx,
+                    gas_estimate: &gas_estimate,
                 },
                 BlockAlignedEnqueueConfig {
                     controller: depth_controller,
                     fallback_block_gas_limit: block_gas_limit,
                     block_time: self.config.block_time,
+                    steady_submission_interval: self.config.steady_submission_interval,
                     presign_target_gas: floor_gas.saturating_mul(2).min(
                         u128::from(capacity as u64).saturating_mul(u128::from(initial_avg_gas)),
                     ),
@@ -822,7 +868,7 @@ impl LoadRunner {
                     deadline: enqueue_deadline,
                 },
                 &mut inclusion_pulse_rx,
-                &self.stop_flag,
+                &self.stop,
                 &mut EnqueueDrainState {
                     submit_event_rx: &mut submit_event_rx,
                     queued_per_sender: &mut queued_per_sender,
@@ -878,8 +924,6 @@ impl LoadRunner {
                 }
             }
         }
-        base_fee_task.abort();
-
         if let Err(err) = enqueue_result {
             warn!(
                 error = %err,
@@ -897,21 +941,13 @@ impl LoadRunner {
         }
 
         while self.config.duration.is_none_or(|d| start.elapsed() < d)
-            && !self.stop_flag.load(Ordering::SeqCst)
+            && !self.stop.is_cancelled()
             && open_loop_enqueue_error.is_none()
             && !results_tracker.measurement_finished()
         {
             // --- Housekeeping (runs once per batch iteration) ---
 
-            if last_base_fee_refresh.elapsed() >= BASE_FEE_REFRESH_INTERVAL {
-                if let Ok(new_base_fee) = self.client.get_base_fee().await
-                    && new_base_fee != self.base_fee
-                {
-                    debug!(old_base_fee = self.base_fee, new_base_fee, "base fee updated");
-                    self.base_fee = new_base_fee;
-                }
-                last_base_fee_refresh = Instant::now();
-            }
+            self.base_fee = *base_fee_rx.borrow();
 
             Self::drain_run_events(
                 &mut submit_event_rx,
@@ -922,11 +958,6 @@ impl LoadRunner {
                 &results_tracker,
             );
 
-            // Drain flashblock observations for the rolling window (separate from
-            // confirmed metrics to avoid double-counting in the final summary).
-            for (latency, observed_at) in results_tracker.drain_flashblock_observations() {
-                self.collector.record_flashblock_observed(latency, observed_at);
-            }
             // Drain confirmed metrics non-blocking so the rolling window stays
             // current during the run (not just during the post-run drain).
             for metrics in results_tracker.drain_confirmed_metrics() {
@@ -969,8 +1000,7 @@ impl LoadRunner {
                     "timed out waiting for submit queue to drain, closing submit queue"
                 );
             }
-            let failures =
-                submission_pipeline.close_and_fail_queued("submit queue abandoned").await;
+            let failures = submission_pipeline.close_and_fail_queued("submit queue abandoned");
             Self::apply_queued_submit_failures(
                 failures,
                 &mut queued_per_sender,
@@ -994,10 +1024,6 @@ impl LoadRunner {
         for lag in results_tracker.drain_completed_refill_lags() {
             self.collector.record_completed_refill_lag(lag);
         }
-
-        // Keep background watchers alive through the drain so late flashblock
-        // inclusions and block observations can still be joined into metrics.
-        self.stop_flag.store(true, Ordering::SeqCst);
 
         self.set_display_stage(LoadTestStage::DrainingConfirmations);
 
@@ -1026,9 +1052,6 @@ impl LoadRunner {
         let mut last_drain_report = Instant::now();
 
         while drain_start.elapsed() < confirmation_drain_timeout {
-            for (latency, observed_at) in results_tracker.drain_flashblock_observations() {
-                self.collector.record_flashblock_observed(latency, observed_at);
-            }
             let metrics = results_tracker.drain_confirmed_metrics();
             let has_confirmed = !metrics.is_empty();
             if has_confirmed {
@@ -1096,9 +1119,6 @@ impl LoadRunner {
             self.collector.record_undrained_inventory(undrained, undrained_gas);
         }
 
-        for (latency, observed_at) in results_tracker.drain_flashblock_observations() {
-            self.collector.record_flashblock_observed(latency, observed_at);
-        }
         for metrics in results_tracker.drain_confirmed_metrics() {
             self.collector.record_confirmed(metrics);
             last_confirmed_at = start.elapsed();
@@ -1117,14 +1137,6 @@ impl LoadRunner {
             match tokio::time::timeout(Duration::from_secs(2), task).await {
                 Ok(Err(error)) if error.is_panic() => {
                     warn!(error = %error, "canonical head watcher panicked");
-                }
-                _ => {}
-            }
-        }
-        if let Some(task) = flashblock_watcher_task {
-            match tokio::time::timeout(Duration::from_secs(2), task).await {
-                Ok(Err(error)) if error.is_panic() => {
-                    warn!(error = %error, "flashblock watcher panicked");
                 }
                 _ => {}
             }
@@ -1181,24 +1193,16 @@ impl LoadRunner {
         Ok(summary)
     }
 
-    async fn sender_start_nonces(&self, sender_addresses: &[Address]) -> Result<Vec<u64>> {
-        let nonce_futures = sender_addresses.iter().map(|from| async move {
-            let nonce_manager = self.nonce_managers.get(from).ok_or_else(|| {
-                BaselineError::Transaction(format!("missing nonce manager for sender {from}"))
-            })?;
+    /// Bounded by the query client's [`RPC_TIMEOUT`](crate::rpc::RPC_TIMEOUT).
+    async fn pending_nonce(client: &QueryProvider, sender: Address) -> Result<u64> {
+        // The transport error can embed a credential-bearing RPC URL, so it is not formatted.
+        client.get_transaction_count(sender).pending().await.map_err(|_| {
+            BaselineError::Rpc(format!("failed to fetch pending nonce for sender {sender}"))
+        })
+    }
 
-            nonce_manager.reset().await;
-            let nonce_guard = nonce_manager.next_nonce().await.map_err(|e| {
-                BaselineError::Transaction(format!(
-                    "failed to fetch starting nonce for sender {from}: {e}"
-                ))
-            })?;
-            let nonce = nonce_guard.nonce();
-            nonce_guard.rollback();
-            Ok(nonce)
-        });
-
-        stream::iter(nonce_futures)
+    async fn pending_nonces(client: &QueryProvider, senders: &[Address]) -> Result<Vec<u64>> {
+        stream::iter(senders.iter().map(|&sender| Self::pending_nonce(client, sender)))
             .buffered(super::funding::FUNDING_CONCURRENCY)
             .try_collect()
             .await
@@ -1233,8 +1237,11 @@ impl LoadRunner {
         Ok(block.header.number)
     }
 
+    /// Prepares `txs_per_sender` requests per sender. Priority-lead validity senders draw from
+    /// `lead_payload` when one is configured; every other sender draws from the weighted mix.
     fn build_sender_jobs(
         generator: &mut WorkloadGenerator,
+        lead_payload: Option<&SelectedPayload>,
         recipient_keys: &mut Option<KeyStream>,
         recipient_rng: &mut SeededRng,
         config: &PresignConfig,
@@ -1266,9 +1273,16 @@ impl LoadRunner {
             let pair_index = Self::b20_partner_index(sender_index, sender_count);
             let pair_recipient = config.sender_addresses[pair_index];
             let cohort = config.validity_router.cohort_for_sender(from);
+            let fixed_payload = match cohort {
+                SubmitCohort::ValidityPassPriorityLead => lead_payload,
+                SubmitCohort::Plain | SubmitCohort::ValidityPass => None,
+            };
             let mut prepared_txs = Vec::with_capacity(txs_per_sender);
             for _ in 0..txs_per_sender {
-                let payload = generator.select_payload()?;
+                let payload = match fixed_payload {
+                    Some(payload) => payload.clone(),
+                    None => generator.select_payload()?,
+                };
                 let sender_pool_recipient =
                     if payload.uses_pair_recipient() { pair_recipient } else { ring_recipient };
                 let to = if payload.uses_runner_recipient() {
@@ -1291,12 +1305,13 @@ impl LoadRunner {
                     config.validity_router.predicates_for(cohort, current_block, from, to_addr);
 
                 prepared_txs.push(PreparedTransaction {
+                    native: tx_request.transaction_type == Some(TxBaseConstants::BASE_TX_TYPE),
                     from,
                     to: to_addr,
                     value,
                     data,
                     gas_limit,
-                    estimated_gas: config.estimated_gas,
+                    estimated_gas: config.gas_estimate.get(),
                     validity,
                     cohort,
                 });
@@ -1435,6 +1450,7 @@ impl LoadRunner {
             };
             let sender_jobs = Self::build_sender_jobs(
                 &mut producer_state.generator,
+                producer_state.lead_payload.as_ref(),
                 &mut producer_state.recipient_keys,
                 &mut producer_state.recipient_rng,
                 &config,
@@ -1491,23 +1507,9 @@ impl LoadRunner {
                 continue;
             }
 
-            let nonce_manager = config.nonce_managers.get(&reset.address).ok_or_else(|| {
-                BaselineError::Transaction(format!(
-                    "missing nonce manager for sender {} during nonce reset",
-                    reset.address
-                ))
-            })?;
-            // The nonce manager uses the pending tag for load-test senders, so this restarts after
-            // transactions the node already accepted while avoiding the rejected stale tail.
-            nonce_manager.reset().await;
-            let nonce_guard = nonce_manager.next_nonce().await.map_err(|e| {
-                BaselineError::Transaction(format!(
-                    "failed to reset nonce for sender {}: {e}",
-                    reset.address
-                ))
-            })?;
-            let next_nonce = nonce_guard.nonce();
-            nonce_guard.rollback();
+            // The pending nonce restarts after transactions the node already accepted while
+            // avoiding the rejected stale tail.
+            let next_nonce = Self::pending_nonce(&config.query_client, reset.address).await?;
 
             config.sender_next_nonces[reset.sender_index] = next_nonce;
             config.sender_generations[reset.sender_index] = reset.generation;
@@ -1594,11 +1596,12 @@ impl LoadRunner {
         enqueue_state: &mut PresignEnqueueState<'_>,
         config: BlockAlignedEnqueueConfig,
         inclusion_pulse_rx: &mut mpsc::Receiver<InclusionPulse>,
-        stop_flag: &AtomicBool,
+        stop: &CancellationToken,
         drain_state: &mut EnqueueDrainState<'_>,
     ) -> Result<()> {
-        let safety_interval =
-            (config.block_time / 4).clamp(Duration::from_millis(1), Duration::from_millis(250));
+        let safety_interval = config.steady_submission_interval.unwrap_or_else(|| {
+            (config.block_time / 4).clamp(Duration::from_millis(1), Duration::from_millis(250))
+        });
         let mut safety_tick = tokio::time::interval(safety_interval);
         safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_block_gas_limit = config.fallback_block_gas_limit;
@@ -1615,7 +1618,7 @@ impl LoadRunner {
 
         loop {
             drain_state.drain_run_events();
-            if stop_flag.load(Ordering::SeqCst)
+            if stop.is_cancelled()
                 || config.deadline.is_some_and(|deadline| Instant::now() >= deadline)
             {
                 return Ok(());
@@ -1635,7 +1638,6 @@ impl LoadRunner {
                 let Some(canonical) = pulse.canonical else {
                     continue;
                 };
-                enqueue_state.base_fee_tx.send_replace(canonical.base_fee);
                 Self::record_terminal_canonical_cycle(canonical, &config, drain_state);
                 last_recorded_canonical_block = Some(canonical.number);
                 continue;
@@ -1649,7 +1651,6 @@ impl LoadRunner {
                     };
                     if let Some(canonical) = pulse.canonical {
                         last_block_gas_limit = canonical.gas_limit;
-                        enqueue_state.base_fee_tx.send_replace(canonical.base_fee);
                     }
                     last_pulse_at = pulse.observed_at;
                     if drain_state.results_tracker.measurement_finished() {
@@ -1673,7 +1674,11 @@ impl LoadRunner {
                     }
                 }
                 _ = safety_tick.tick() => {
-                    if last_pulse_at.elapsed() >= fallback_refill_interval {
+                    // Steady submission refills on every tick, so arrivals do not depend on
+                    // when canonical blocks are observed.
+                    if config.steady_submission_interval.is_some()
+                        || last_pulse_at.elapsed() >= fallback_refill_interval
+                    {
                         Self::run_refill_cycle(
                             enqueue_state,
                             InclusionPulse::safety(Instant::now()),
@@ -1709,7 +1714,8 @@ impl LoadRunner {
     ) {
         let plan_started = Instant::now();
         let depth_gas = drain_state.mempool_depth_gas();
-        let plan = config.controller.plan(
+        let (_, canonical_p99) = drain_state.collector.rolling_p50_p99();
+        let plan = config.controller.with_confirmation_latency(canonical_p99).plan(
             canonical.observed_at,
             canonical.gas_limit,
             depth_gas,
@@ -1780,7 +1786,7 @@ impl LoadRunner {
             let Some(&sender_index) = enqueue_state.sender_indices.get(&sender) else {
                 continue;
             };
-            let Some(generation) = enqueue_state.buffer.reset_sender(sender_index, sender) else {
+            let Some(generation) = enqueue_state.buffer.reset_sender(sender_index) else {
                 continue;
             };
             // Reset is split across the enqueue and producer tasks: the enqueue side owns the
@@ -1807,30 +1813,48 @@ impl LoadRunner {
         }
 
         let plan_started = Instant::now();
+        let (observed_gas, observed_count) = drain_state.results_tracker.observed_gas();
+        let previous_estimate = enqueue_state.gas_estimate.get();
+        let estimated_gas = enqueue_state.gas_estimate.update(observed_gas, observed_count);
+        if estimated_gas != previous_estimate {
+            drain_state.collector.set_estimated_gas(estimated_gas);
+            info!(
+                estimated_gas,
+                previous_estimate, observed_count, "corrected pacing gas estimate from receipt gas"
+            );
+        }
         let depth_gas = drain_state.mempool_depth_gas();
         let block_gas_limit = canonical.map_or(fallback_block_gas_limit, |block| block.gas_limit);
-        let plan = config.controller.plan(
-            cycle_started,
-            block_gas_limit,
-            depth_gas,
-            drain_state.results_tracker.confirmed_gas(),
-            enqueue_state.progress.offered_gas,
-        );
+        let (_, canonical_p99) = drain_state.collector.rolling_p50_p99();
+        let plan = config
+            .controller
+            .with_capacity_gas(
+                u128::from(config.max_total_in_flight as u64)
+                    .saturating_mul(u128::from(estimated_gas)),
+            )
+            .with_confirmation_latency(canonical_p99)
+            .with_previous_cycle(enqueue_state.progress.last_cycle_at)
+            .plan(
+                cycle_started,
+                block_gas_limit,
+                depth_gas,
+                drain_state.results_tracker.confirmed_gas(),
+                enqueue_state.progress.offered_gas,
+            );
+        enqueue_state.progress.last_cycle_at = Some(cycle_started);
         let buffered_before = enqueue_state.buffer.buffered_gas();
-        let mut sender_slots: HashMap<Address, u64> = drain_state
-            .queued_per_sender
-            .iter()
-            .map(|(from, queued)| {
-                let occupied =
-                    queued.saturating_add(drain_state.results_tracker.in_flight_for(from));
-                (
-                    *from,
-                    u64::try_from(config.max_in_flight_per_sender)
-                        .unwrap_or(u64::MAX)
-                        .saturating_sub(occupied),
-                )
-            })
-            .collect();
+        let max_in_flight_per_sender =
+            u64::try_from(config.max_in_flight_per_sender).unwrap_or(u64::MAX);
+        let mut sender_slots = vec![0u64; enqueue_state.sender_indices.len()];
+        for (from, &sender_index) in enqueue_state.sender_indices {
+            let occupied = drain_state
+                .queued_per_sender
+                .get(from)
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(drain_state.results_tracker.in_flight_for(from));
+            sender_slots[sender_index] = max_in_flight_per_sender.saturating_sub(occupied);
+        }
         let remaining_transaction_slots =
             drain_state.remaining_transaction_slots(config.max_total_in_flight);
         let mut selected = enqueue_state.buffer.take_gas_with_limits(
@@ -1863,6 +1887,9 @@ impl LoadRunner {
 
         let submit_started = Instant::now();
         let first_batch_id = enqueue_state.next_submit_batch_id.load(Ordering::SeqCst);
+        let batches =
+            first_batch_id..first_batch_id + selected.len().div_ceil(SIGNED_BATCH_SIZE) as u64;
+        drain_state.results_tracker.open_refill(batches.clone(), cycle_started);
         while !selected.is_empty() {
             if !Self::enqueue_signed_batch(
                 enqueue_state.submission_pipeline,
@@ -1877,10 +1904,11 @@ impl LoadRunner {
                 break;
             }
         }
-        let batch_ids: Vec<u64> =
-            (first_batch_id..enqueue_state.next_submit_batch_id.load(Ordering::SeqCst)).collect();
+        for unsent in enqueue_state.next_submit_batch_id.load(Ordering::SeqCst)..batches.end {
+            drain_state.results_tracker.abandon_refill_batch(unsent);
+        }
         let refill_lag = Self::wait_for_batch_completions(
-            &batch_ids,
+            &batches,
             cycle_started,
             Duration::from_millis(100),
             drain_state,
@@ -1888,16 +1916,12 @@ impl LoadRunner {
         .await;
         let submit_time = refill_lag
             .map(|lag| lag.saturating_sub(submit_started.saturating_duration_since(cycle_started)));
-        if !batch_ids.is_empty() && refill_lag.is_none() {
-            drain_state.results_tracker.register_pending_refill(batch_ids.clone(), cycle_started);
-        }
         let resulting_depth_gas = drain_state.mempool_depth_gas();
         drain_state.collector.record_pacing_cycle(PacingCycleObservation {
             elapsed: cycle_started
                 .saturating_duration_since(config.controller.measurement_started_at),
             source: match pulse.source {
                 InclusionSource::Canonical => PacingCycleSource::Canonical,
-                InclusionSource::Flashblock => PacingCycleSource::Flashblock,
                 InclusionSource::Safety => PacingCycleSource::Safety,
             },
             block_observed: canonical.is_some(),
@@ -1922,33 +1946,31 @@ impl LoadRunner {
         Ok(())
     }
 
+    /// Waits up to `budget` for a refill cycle's batches to complete. Returns the cycle's
+    /// acknowledgement lag, or `None` when the cycle turns late and reports its lag later through
+    /// [`ResultsTracker::drain_completed_refill_lags`].
     async fn wait_for_batch_completions(
-        batch_ids: &[u64],
+        batches: &Range<u64>,
         cycle_started: Instant,
         budget: Duration,
         drain_state: &mut EnqueueDrainState<'_>,
     ) -> Option<Duration> {
-        if batch_ids.is_empty() {
-            return Some(Duration::ZERO);
-        }
-
         let deadline = cycle_started + budget;
         loop {
             drain_state.drain_run_events();
-            if let Some(completed_at) =
-                drain_state.results_tracker.take_completed_batches(batch_ids)
-            {
-                return Some(completed_at.saturating_duration_since(cycle_started));
+            if drain_state.results_tracker.refill_acked(batches) {
+                break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return None;
+                break;
             }
             match tokio::time::timeout(remaining, drain_state.submit_event_rx.recv()).await {
                 Ok(Some(event)) => drain_state.apply_submit_event(event),
-                Ok(None) | Err(_) => return None,
+                Ok(None) | Err(_) => break,
             }
         }
+        drain_state.results_tracker.stop_refill_wait(batches)
     }
 
     async fn enqueue_prefill_transactions(
@@ -1957,12 +1979,12 @@ impl LoadRunner {
         max_in_flight_per_sender: usize,
         max_total_in_flight: usize,
         deadline: Instant,
-        stop_flag: &AtomicBool,
+        stop: &CancellationToken,
         drain_state: &mut EnqueueDrainState<'_>,
     ) -> Result<()> {
         while enqueue_state.buffer.buffered_gas() < target_gas {
             drain_state.drain_run_events();
-            if stop_flag.load(Ordering::SeqCst) {
+            if stop.is_cancelled() {
                 return Err(BaselineError::Transaction("stopped during open-loop enqueue".into()));
             }
             if Instant::now() >= deadline {
@@ -1981,11 +2003,10 @@ impl LoadRunner {
             Self::buffer_presigned_chunk(enqueue_state.buffer, enqueue_state.progress, chunk);
         }
 
-        let mut sender_slots: HashMap<Address, u64> = drain_state
-            .queued_per_sender
-            .keys()
-            .map(|from| (*from, u64::try_from(max_in_flight_per_sender).unwrap_or(u64::MAX)))
-            .collect();
+        let mut sender_slots = vec![
+            u64::try_from(max_in_flight_per_sender).unwrap_or(u64::MAX);
+            enqueue_state.sender_indices.len()
+        ];
         let mut selected = enqueue_state.buffer.take_gas_with_limits(
             target_gas,
             &mut sender_slots,
@@ -2048,6 +2069,7 @@ impl LoadRunner {
                         drain_state.queued_gas.saturating_sub(u128::from(signed_tx.estimated_gas));
                 }
                 drain_state.collector.record_failures("submit queue closed", failed_count);
+                drain_state.results_tracker.abandon_refill_batch(batch_id);
                 false
             }
         }
@@ -2062,7 +2084,6 @@ impl LoadRunner {
         stage: LoadTestStage,
     ) -> DisplaySnapshot {
         let (p50, p99) = self.collector.rolling_p50_p99();
-        let (flashblocks_p50, flashblocks_p99) = self.collector.rolling_flashblocks_p50_p99();
         DisplaySnapshot {
             elapsed: start.elapsed(),
             duration: self.config.duration,
@@ -2078,8 +2099,6 @@ impl LoadRunner {
             target_gps: self.config.target_gps,
             p50_latency: p50,
             p99_latency: p99,
-            flashblocks_p50_latency: flashblocks_p50,
-            flashblocks_p99_latency: flashblocks_p99,
             gas_price_gwei: self.base_fee as f64 / 1e9,
         }
     }
@@ -2153,9 +2172,6 @@ impl LoadRunner {
         for metrics in results_tracker.drain_confirmed_metrics() {
             collector.record_confirmed(metrics);
         }
-        for (latency, observed_at) in results_tracker.drain_flashblock_observations() {
-            collector.record_flashblock_observed(latency, observed_at);
-        }
     }
 
     fn apply_queued_submit_failures(
@@ -2178,15 +2194,13 @@ impl LoadRunner {
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU64},
-        },
+        sync::{Arc, atomic::AtomicU64},
         time::{Duration, Instant},
     };
 
-    use alloy_primitives::{Address, Bytes, TxHash};
+    use alloy_primitives::{Address, Bytes, TxHash, U256};
     use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     use super::{
         BlockAlignedEnqueueConfig, EnqueueDrainState, EnqueueProgress, InclusionPulse, InjectLimit,
@@ -2199,12 +2213,209 @@ mod tests {
             SUBMIT_BATCH_QUEUE_BUFFER, SignedBatch, SignedTransaction, SubmissionPipeline,
             SubmitCohort, SubmitEvent,
         },
+        workload::SelectedPayload,
     };
+
+    /// Native envelope selection and fresh-recipient values survive preparation.
+    #[tokio::test]
+    async fn eip8430_preparation_preserves_envelope_and_recipient() {
+        let config = crate::runner::LoadConfig {
+            account_count: 2,
+            fresh_recipient_ratio: 1.0,
+            transactions: vec![crate::runner::TxConfig {
+                weight: 100,
+                tx_type: crate::runner::TxType::Eip8430Transfer,
+            }],
+            ..crate::runner::LoadConfig::devnet()
+        };
+        let runner = LoadRunner::new(config.clone()).expect("native runner must initialize");
+        let addresses: Vec<_> = runner.accounts.accounts().iter().map(|a| a.address).collect();
+        let (_, rx) = tokio::sync::watch::channel(1);
+        let (signed_chunk_tx, _) = mpsc::channel(1);
+        let (_, nonce_reset_rx) = mpsc::channel(1);
+        let presign = super::PresignConfig {
+            sender_addresses: addresses.clone(),
+            sender_next_nonces: vec![7, 9],
+            sender_generations: vec![0, 0],
+            signers: Arc::clone(&runner.signers),
+            chain_id: config.chain_id,
+            base_fee_rx: rx,
+            max_gas_price: config.max_gas_price,
+            validity_priority_lead_multiplier: 1,
+            validity_priority_fee_divisor: 1,
+            gas_estimate: super::GasEstimate::new(50_000),
+            fresh_recipient_ratio: 1.0,
+            signed_chunk_tx,
+            nonce_reset_rx,
+            validity_router: crate::runner::ValidityRouter::new(&config),
+            query_client: runner.client.clone(),
+        };
+        let mut generator = runner.generator;
+        let mut keys = runner.recipient_keys;
+        let mut rng = crate::workload::SeededRng::new(42);
+        let jobs = LoadRunner::build_sender_jobs(
+            &mut generator,
+            None,
+            &mut keys,
+            &mut rng,
+            &presign,
+            1,
+            0,
+        )
+        .expect("native requests must prepare");
+        assert_eq!(jobs.len(), 2, "exactly one job per sender must be prepared");
+        for (i, job) in jobs.iter().enumerate() {
+            assert_eq!(job.start_nonce, [7, 9][i], "existing sender nonce must be retained");
+            assert_eq!(job.prepared_txs.len(), 1, "exactly one request per sender is requested");
+            let tx = &job.prepared_txs[0];
+            assert!(tx.native, "native marker must survive request preparation");
+            assert!(
+                !addresses.contains(&tx.to.expect("transfer recipient")),
+                "fresh recipient must not be a sender-pool address"
+            );
+            assert_eq!(tx.gas_limit, 200_000, "native gas ceiling must survive preparation");
+            assert_eq!(
+                tx.estimated_gas, 50_000,
+                "pacing must use calibrated gas rather than ceiling"
+            );
+        }
+
+        presign.gas_estimate.update(64 * 70_000, 64);
+        let jobs = LoadRunner::build_sender_jobs(
+            &mut generator,
+            None,
+            &mut keys,
+            &mut rng,
+            &presign,
+            1,
+            0,
+        )
+        .expect("native requests must prepare");
+        assert_eq!(
+            jobs[0].prepared_txs[0].estimated_gas, 60_000,
+            "later transactions must carry the receipt-corrected estimate"
+        );
+    }
+
+    /// Priority-lead validity senders send the configured lead payload with its declared gas
+    /// limit; bulk validity senders stay on the weighted mix.
+    #[tokio::test]
+    async fn lead_payload_replaces_the_mix_for_priority_lead_senders_only() {
+        let counter = Address::repeat_byte(0xcc);
+        let config = crate::runner::LoadConfig {
+            account_count: 32,
+            transactions: vec![crate::runner::TxConfig {
+                weight: 100,
+                tx_type: crate::runner::TxType::DoubleCounter { contract: counter },
+            }],
+            validity_ratio: 1.0,
+            validity_predicates: vec![crate::runner::ValidityPredicateTemplate::BlockNumber {
+                op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+                bound: crate::runner::BlockNumberBound::Absolute(U256::ZERO),
+            }],
+            validity_priority_lead_ratio: 0.5,
+            validity_priority_lead_payload: Some(crate::runner::TxType::RevertArb {
+                contract: counter,
+                gas_limit: 2_000_000,
+            }),
+            ..crate::runner::LoadConfig::devnet()
+        };
+        config.validate().expect("lead payload config is valid");
+        let runner = LoadRunner::new(config.clone()).expect("runner must initialize");
+        let addresses: Vec<_> = runner.accounts.accounts().iter().map(|a| a.address).collect();
+        let (_, rx) = tokio::sync::watch::channel(1);
+        let (signed_chunk_tx, _) = mpsc::channel(1);
+        let (_, nonce_reset_rx) = mpsc::channel(1);
+        let presign = super::PresignConfig {
+            sender_addresses: addresses.clone(),
+            sender_next_nonces: vec![0; addresses.len()],
+            sender_generations: vec![0; addresses.len()],
+            signers: Arc::clone(&runner.signers),
+            chain_id: config.chain_id,
+            base_fee_rx: rx,
+            max_gas_price: config.max_gas_price,
+            validity_priority_lead_multiplier: 20,
+            validity_priority_fee_divisor: 1,
+            gas_estimate: super::GasEstimate::new(50_000),
+            fresh_recipient_ratio: 0.0,
+            signed_chunk_tx,
+            nonce_reset_rx,
+            validity_router: crate::runner::ValidityRouter::new(&config),
+            query_client: runner.client.clone(),
+        };
+        let lead_payload = config
+            .validity_priority_lead_payload
+            .as_ref()
+            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, None));
+        let mut generator = runner.generator;
+        let mut keys = runner.recipient_keys;
+        let mut rng = crate::workload::SeededRng::new(42);
+
+        let jobs = LoadRunner::build_sender_jobs(
+            &mut generator,
+            lead_payload.as_ref(),
+            &mut keys,
+            &mut rng,
+            &presign,
+            2,
+            0,
+        )
+        .expect("requests must prepare");
+
+        let mut lead_txs = 0;
+        let mut bulk_txs = 0;
+        for job in &jobs {
+            for tx in &job.prepared_txs {
+                assert_eq!(tx.to, Some(counter), "both payloads target the counter");
+                assert_eq!(tx.estimated_gas, 50_000, "pacing keeps the calibrated estimate");
+                assert!(!tx.validity.is_empty(), "every sender is on the validity path");
+                match tx.cohort {
+                    SubmitCohort::ValidityPassPriorityLead => {
+                        lead_txs += 1;
+                        assert_eq!(
+                            tx.gas_limit, 2_000_000,
+                            "reverting arb keeps its declared limit"
+                        );
+                        assert_eq!(tx.data.as_ref(), &crate::workload::REVERT_ARB_SELECTOR);
+                    }
+                    SubmitCohort::ValidityPass => {
+                        bulk_txs += 1;
+                        assert_eq!(tx.gas_limit, crate::workload::DOUBLE_COUNTER_GAS_LIMIT);
+                        assert_eq!(
+                            tx.data,
+                            crate::workload::DoubleCounterPayload::encode_increment2()
+                        );
+                    }
+                    SubmitCohort::Plain => panic!("validity_ratio 1.0 leaves no plain senders"),
+                }
+            }
+        }
+        assert!(lead_txs > 0 && bulk_txs > 0, "seeded routing must populate both cohorts");
+        assert_eq!(lead_txs + bulk_txs, 64);
+    }
+
     #[test]
     fn mempool_target_rounds_up_and_clamps_to_capacity() {
         assert_eq!(LoadRunner::mempool_target_transactions(300, 70, 10).unwrap(), 5);
         assert_eq!(LoadRunner::mempool_target_transactions(300, 70, 4).unwrap(), 4);
         assert!(LoadRunner::mempool_target_transactions(300, 0, 10).is_err());
+    }
+
+    fn test_pipeline(
+        results_tracker: &ResultsTracker,
+        submit_event_tx: mpsc::Sender<SubmitEvent>,
+    ) -> SubmissionPipeline {
+        SubmissionPipeline::start(
+            Arc::new(HashMap::new()),
+            Arc::new(Vec::new()),
+            results_tracker.clone(),
+            submit_event_tx,
+            PipelineStartConfig {
+                chain_id: 1,
+                max_concurrent_submit_requests: None,
+                validity_signing: crate::config::ValiditySigningMode::Adaptive,
+            },
+        )
     }
 
     fn test_signed_batch(id: u64, from: Address) -> SignedBatch {
@@ -2218,6 +2429,7 @@ mod tests {
                 from,
                 nonce: id,
                 gas_limit: 21_000,
+                priority_fee: 0,
                 estimated_gas: 21_000,
                 validity: Vec::new(),
                 cohort: SubmitCohort::Plain,
@@ -2237,21 +2449,7 @@ mod tests {
         let mut queued_gas = 21_000u128;
 
         let (submit_event_tx, mut submit_event_rx) = mpsc::channel(1);
-        let mut submission_pipeline = SubmissionPipeline::start(
-            Arc::new(HashMap::new()),
-            Arc::new(HashMap::new()),
-            Arc::new(Vec::new()),
-            results_tracker.clone(),
-            submit_event_tx.clone(),
-            PipelineStartConfig {
-                chain_id: 1,
-                max_gas_price: u128::MAX,
-                validity_priority_lead_multiplier: 1,
-                validity_priority_fee_divisor: 1,
-                max_concurrent_submit_requests: None,
-                validity_signing: crate::config::ValiditySigningMode::Adaptive,
-            },
-        );
+        let mut submission_pipeline = test_pipeline(&results_tracker, submit_event_tx.clone());
 
         submission_pipeline.shutdown_and_join(Duration::from_secs(1)).await;
 
@@ -2272,7 +2470,7 @@ mod tests {
                 .send(SubmitEvent::Submitted(TxHash::repeat_byte(0xaa)))
                 .await
                 .expect("second send should unblock only after event drain");
-            let _ = submission_pipeline.close_and_fail_queued("test queue close").await;
+            let _ = submission_pipeline.close_and_fail_queued("test queue close");
         };
 
         let (enqueue_result, ()) = {
@@ -2301,6 +2499,142 @@ mod tests {
         assert!(enqueue_result.is_err(), "enqueue should fail after queue is closed");
         assert_eq!(queued_per_sender.get(&sender).copied(), Some(0));
         assert_eq!(collector.submitted_count(), 1);
+    }
+
+    /// The latency allowance is independent of short blocks and remains bounded.
+    #[test]
+    fn canonical_latency_window_is_bounded() {
+        let started = Instant::now();
+        let controller = MempoolDepthController::new(
+            Some(375_000_000),
+            Duration::from_millis(200),
+            4_000_000_000,
+            started,
+        );
+        let plan = controller.with_confirmation_latency(Duration::from_millis(1200)).plan(
+            started + Duration::from_secs(2),
+            150_000_000,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(
+            plan.floor_gas, 525_000_000,
+            "p99 plus one block must reserve 1.4 seconds of target gas"
+        );
+        assert_eq!(
+            plan.ceiling_gas, 1_050_000_000,
+            "catchup window must be bounded at twice the floor"
+        );
+        let capped = controller.with_confirmation_latency(Duration::from_secs(60)).plan(
+            started + Duration::from_secs(60),
+            150_000_000,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(
+            capped.ceiling_gas, 7_500_000_000,
+            "latency must cap at ten seconds before the catchup margin"
+        );
+        assert_eq!(capped.inject_gas, 4_000_000_000, "sender capacity remains the tighter bound");
+    }
+
+    /// Simulates delayed canonical acknowledgements with no other inclusion pulses.
+    fn canonical_simulation(block_time: Duration, adaptive: bool, rpc_stall: bool) -> (u128, u128) {
+        let started = Instant::now();
+        let controller =
+            MempoolDepthController::new(Some(375_000_000), block_time, 4_000_000_000, started);
+        let mut pending = Vec::new();
+        let mut offered = 0;
+        let mut confirmed = 0;
+        let mut peak = 0;
+        let mut samples = Vec::new();
+        for tick in 1..=1200u64 {
+            let elapsed = Duration::from_millis(tick * 50);
+            pending.retain(|&(sent, due, gas)| {
+                if due <= tick {
+                    confirmed += gas;
+                    samples.push((tick, Duration::from_millis((tick - sent) * 50)));
+                    false
+                } else {
+                    true
+                }
+            });
+            let depth = offered - confirmed;
+            // Advance the existing estimator's ten-second sample window on simulated time.
+            samples.retain(|&(observed_tick, _)| observed_tick + 200 >= tick);
+            let mut observed = crate::metrics::RollingWindow::new();
+            for &(_, latency) in &samples {
+                observed.push_latency(latency, Instant::now());
+            }
+            let latency = if adaptive { observed.p50_p99().1 } else { Duration::ZERO };
+            let plan = controller.with_confirmation_latency(latency).plan(
+                started + elapsed,
+                1_000_000_000,
+                depth,
+                confirmed,
+                offered,
+            );
+            assert!(
+                plan.inject_gas <= plan.ceiling_gas.saturating_sub(depth),
+                "refill must respect latency ceiling"
+            );
+            assert!(
+                depth + plan.inject_gas <= 4_000_000_000,
+                "refill must respect sender capacity"
+            );
+            if plan.inject_gas > 0 {
+                offered += plan.inject_gas;
+                // Half the submissions confirm in 700ms, with a 1.2s tail. An RPC
+                // rejection retains queued work during retry backoff rather than releasing it.
+                let delay = if rpc_stall && tick >= 400 {
+                    1200
+                } else if tick % 100 >= 98 {
+                    24
+                } else if tick % 100 < 50 {
+                    14
+                } else {
+                    18
+                };
+                // Batch inclusion into actual block intervals before observation delay.
+                let block_ticks =
+                    u64::try_from(block_time.as_millis() / 50).expect("block ticks fit u64");
+                let due = tick.div_ceil(block_ticks) * block_ticks + delay;
+                pending.push((tick, due, plan.inject_gas));
+            }
+            peak = peak.max(offered - confirmed);
+        }
+        (offered, peak)
+    }
+
+    /// Canonical-only feedback sustains short-block targets and bounds RPC retry backlog.
+    #[test]
+    fn canonical_only_pacing_simulation() {
+        let before = canonical_simulation(Duration::from_millis(200), false, false);
+        let after = canonical_simulation(Duration::from_millis(200), true, false);
+        let stalled = canonical_simulation(Duration::from_millis(200), true, true);
+        let legacy = canonical_simulation(Duration::from_secs(2), true, false);
+        assert_eq!(
+            before,
+            (9_975_000_000, 150_000_000),
+            "old window must reproduce the exact canonical-only inventory bottleneck"
+        );
+        assert_eq!(
+            after,
+            (22_500_000_000, 468_750_000),
+            "latency window must sustain 375M gas/s with bounded peak inventory"
+        );
+        assert_eq!(
+            stalled,
+            (8_606_250_000, 1_125_000_000),
+            "stalled feedback must stop offers at the bounded inventory window"
+        );
+        assert_eq!(
+            legacy,
+            (22_500_000_000, 1_050_000_000),
+            "2s canonical batching must retain full target rate and bounded inventory"
+        );
     }
 
     #[test]
@@ -2369,6 +2703,91 @@ mod tests {
     }
 
     #[test]
+    fn steady_controller_sends_the_rate_budget_regardless_of_depth() {
+        let started = Instant::now();
+        let controller = MempoolDepthController::new(
+            Some(1_000_000),
+            Duration::from_secs(2),
+            10_000_000,
+            started,
+        )
+        .with_steady_submission(Some(Duration::from_secs(1)));
+
+        // Depth already meets the 2M floor, which stops a block-aligned refill (see the test
+        // above). Steady submission still sends the 1M due: 2M of target minus 1M offered.
+        let plan = controller.plan(
+            started + Duration::from_secs(2),
+            30_000_000,
+            2_000_000,
+            2_000_000,
+            1_000_000,
+        );
+
+        assert_eq!(plan.desired_gas, plan.ceiling_gas);
+        assert_eq!(plan.inject_gas, 1_000_000);
+        assert_eq!(plan.limited_by, InjectLimit::Rate);
+    }
+
+    #[test]
+    fn steady_controller_drains_a_backlog_without_bursting() {
+        let started = Instant::now();
+        let interval = Duration::from_millis(20);
+        let controller = MempoolDepthController::new(
+            Some(400_000_000),
+            Duration::from_millis(200),
+            u128::MAX,
+            started,
+        )
+        .with_steady_submission(Some(interval));
+
+        // Ten seconds behind (4 Ggas owed) with an empty pool, 20 ms after the previous cycle:
+        // block-aligned catch-up would send up to the 160M ceiling at once. Steady sends twice
+        // the 8M due over those 20 ms: 16M.
+        let now = started + Duration::from_secs(10);
+        let plan =
+            controller.with_previous_cycle(Some(now - interval)).plan(now, 160_000_000, 0, 0, 0);
+
+        assert_eq!(plan.inject_gas, 16_000_000);
+        assert_eq!(plan.limited_by, InjectLimit::Rate);
+
+        // A cycle 2 ms after the previous one, such as a canonical pulse right after a tick,
+        // gets only its own share.
+        let plan = controller.with_previous_cycle(Some(now - Duration::from_millis(2))).plan(
+            now,
+            160_000_000,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(plan.inject_gas, 1_600_000);
+    }
+
+    #[test]
+    fn steady_controller_lets_a_late_cycle_catch_up() {
+        let started = Instant::now();
+        let controller = MempoolDepthController::new(
+            Some(400_000_000),
+            Duration::from_millis(200),
+            u128::MAX,
+            started,
+        )
+        .with_steady_submission(Some(Duration::from_millis(20)));
+
+        // The previous cycle ran 100 ms ago and everything due until then was sent, so 40M is
+        // due now. A per-cycle cap of two 20 ms intervals would send only 16M and lose rate.
+        let now = started + Duration::from_secs(10);
+        let plan = controller.with_previous_cycle(Some(now - Duration::from_millis(100))).plan(
+            now,
+            160_000_000,
+            0,
+            0,
+            3_960_000_000,
+        );
+
+        assert_eq!(plan.inject_gas, 40_000_000);
+    }
+
+    #[test]
     fn controller_cannot_inject_past_two_block_ceiling() {
         let started = Instant::now();
         let controller = MempoolDepthController::new(
@@ -2414,26 +2833,12 @@ mod tests {
         let mut queued_gas = 0u128;
         let (_submit_event_tx, mut submit_event_rx) = mpsc::channel(8);
         let (_signed_chunk_tx, mut signed_chunk_rx) = mpsc::channel(1);
-        let (base_fee_tx, _base_fee_rx) = tokio::sync::watch::channel(1_u128);
-        let mut progress = EnqueueProgress { presigned_generated: 0, offered_gas: 0 };
+        let mut progress =
+            EnqueueProgress { presigned_generated: 0, offered_gas: 0, last_cycle_at: None };
         let mut presign_buffer = PresignBuffer::new(1);
-        let pipeline = SubmissionPipeline::start(
-            Arc::new(HashMap::new()),
-            Arc::new(HashMap::new()),
-            Arc::new(Vec::new()),
-            results_tracker.clone(),
-            mpsc::channel(1).0,
-            PipelineStartConfig {
-                chain_id: 1,
-                max_gas_price: u128::MAX,
-                validity_priority_lead_multiplier: 1,
-                validity_priority_fee_divisor: 1,
-                max_concurrent_submit_requests: None,
-                validity_signing: crate::config::ValiditySigningMode::Adaptive,
-            },
-        );
+        let pipeline = test_pipeline(&results_tracker, mpsc::channel(1).0);
         let next_submit_batch_id = AtomicU64::new(0);
-        let stop_flag = AtomicBool::new(false);
+        let stop = CancellationToken::new();
         let (pulse_tx, mut pulse_rx) = mpsc::channel(8);
         let (nonce_reset_tx, _nonce_reset_rx) = mpsc::channel(1);
         let sender_indices = HashMap::from([(sender, 0usize)]);
@@ -2446,7 +2851,7 @@ mod tests {
             sender_indices: &sender_indices,
             buffer: &mut presign_buffer,
             progress: &mut progress,
-            base_fee_tx: &base_fee_tx,
+            gas_estimate: &super::GasEstimate::new(21_000),
         };
         let mut drain_state = EnqueueDrainState {
             submit_event_rx: &mut submit_event_rx,
@@ -2471,19 +2876,25 @@ mod tests {
                         ),
                         fallback_block_gas_limit: 30_000_000,
                         block_time: Duration::from_secs(2),
+                        steady_submission_interval: None,
                         presign_target_gas: 0,
                         max_in_flight_per_sender: 1,
                         max_total_in_flight: 1,
                         deadline: None,
                     },
                     &mut pulse_rx,
-                    &stop_flag,
+                    &stop,
                     &mut drain_state,
                 ),
                 async {
                     let first_observed_at = Instant::now();
                     results_tracker.on_new_block_hashes(
-                        BlockObservation { number: 11, observed_at: first_observed_at },
+                        BlockObservation {
+                            number: 11,
+                            observed_at: first_observed_at,
+                            timestamp_ms: None,
+                            base_fee: 0,
+                        },
                         Vec::new(),
                     );
                     pulse_tx
@@ -2492,7 +2903,6 @@ mod tests {
                                 number: 11,
                                 gas_used: 1,
                                 gas_limit: 30_000_000,
-                                base_fee: 1,
                                 our_included_gas: 0,
                                 expected_boundary: first_observed_at,
                                 observed_at: first_observed_at,
@@ -2506,7 +2916,12 @@ mod tests {
 
                     let second_observed_at = Instant::now();
                     results_tracker.on_new_block_hashes(
-                        BlockObservation { number: 12, observed_at: second_observed_at },
+                        BlockObservation {
+                            number: 12,
+                            observed_at: second_observed_at,
+                            timestamp_ms: None,
+                            base_fee: 0,
+                        },
                         Vec::new(),
                     );
                     pulse_tx
@@ -2515,7 +2930,6 @@ mod tests {
                                 number: 12,
                                 gas_used: 1,
                                 gas_limit: 30_000_000,
-                                base_fee: 1,
                                 our_included_gas: 0,
                                 expected_boundary: second_observed_at,
                                 observed_at: second_observed_at,
@@ -2548,26 +2962,12 @@ mod tests {
         let mut queued_gas = 0u128;
         let (_submit_event_tx, mut submit_event_rx) = mpsc::channel(8);
         let (_signed_chunk_tx, mut signed_chunk_rx) = mpsc::channel(1);
-        let (base_fee_tx, _base_fee_rx) = tokio::sync::watch::channel(1_u128);
-        let mut progress = EnqueueProgress { presigned_generated: 0, offered_gas: 0 };
+        let mut progress =
+            EnqueueProgress { presigned_generated: 0, offered_gas: 0, last_cycle_at: None };
         let mut presign_buffer = PresignBuffer::new(1);
-        let pipeline = SubmissionPipeline::start(
-            Arc::new(HashMap::new()),
-            Arc::new(HashMap::new()),
-            Arc::new(Vec::new()),
-            results_tracker.clone(),
-            mpsc::channel(1).0,
-            PipelineStartConfig {
-                chain_id: 1,
-                max_gas_price: u128::MAX,
-                validity_priority_lead_multiplier: 1,
-                validity_priority_fee_divisor: 1,
-                max_concurrent_submit_requests: None,
-                validity_signing: crate::config::ValiditySigningMode::Adaptive,
-            },
-        );
+        let pipeline = test_pipeline(&results_tracker, mpsc::channel(1).0);
         let next_submit_batch_id = AtomicU64::new(0);
-        let stop_flag = AtomicBool::new(false);
+        let stop = CancellationToken::new();
         let (_pulse_tx, mut pulse_rx) = mpsc::channel(1);
         let (nonce_reset_tx, _nonce_reset_rx) = mpsc::channel(1);
         let sender_indices = HashMap::from([(sender, 0usize)]);
@@ -2583,7 +2983,7 @@ mod tests {
                     sender_indices: &sender_indices,
                     buffer: &mut presign_buffer,
                     progress: &mut progress,
-                    base_fee_tx: &base_fee_tx,
+                    gas_estimate: &super::GasEstimate::new(21_000),
                 },
                 BlockAlignedEnqueueConfig {
                     controller: MempoolDepthController::new(
@@ -2593,7 +2993,8 @@ mod tests {
                         Instant::now(),
                     ),
                     fallback_block_gas_limit: 30_000_000,
-                    block_time: Duration::from_secs(2),
+                    block_time: Duration::from_millis(200),
+                    steady_submission_interval: None,
                     presign_target_gas: 0,
                     max_in_flight_per_sender: 1,
                     max_total_in_flight: 1,
@@ -2604,7 +3005,7 @@ mod tests {
                     deadline: Some(Instant::now() + Duration::from_millis(210)),
                 },
                 &mut pulse_rx,
-                &stop_flag,
+                &stop,
                 &mut EnqueueDrainState {
                     submit_event_rx: &mut submit_event_rx,
                     queued_per_sender: &mut queued_per_sender,
@@ -2622,7 +3023,19 @@ mod tests {
 
         let summary = collector.summarize(Duration::from_secs(1), None);
         assert_eq!(summary.pacing.canonical_cycles, 0);
-        assert!(summary.pacing.safety_cycles >= 2);
+        // The immediate refill and the interval's first tick both run at the start, so a third
+        // cycle means the periodic refill fired before the deadline.
+        assert!(summary.pacing.safety_cycles >= 3);
         assert!(!results_tracker.measurement_finished());
+    }
+
+    #[tokio::test]
+    async fn run_does_not_start_after_an_earlier_stop() {
+        let mut runner =
+            LoadRunner::new(crate::runner::LoadConfig::devnet()).expect("runner must initialize");
+        runner.stop_token().cancel();
+
+        let error = runner.run().await.expect_err("a stopped runner must not start a run");
+        assert!(error.to_string().contains("stopped before the load test started"));
     }
 }

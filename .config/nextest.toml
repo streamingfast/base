@@ -8,7 +8,7 @@ max-threads = 1
 max-threads = 1
 
 [test-groups.system-tests]
-max-threads = 6
+max-threads = 8
 
 [profile.ci]
 junit = { path = "test-results.xml" }
@@ -44,7 +44,7 @@ filter = 'binary(e2e_testsuite)'
 test-group = 'e2e-tests'
 
 [[profile.default.overrides]]
-filter = 'package(base-builder-core) & (binary(data_availability) | binary(flashblocks) | binary(txpool))'
+filter = 'package(base-builder-core) & (binary(data_availability) | binary(txpool))'
 test-group = 'builder-integration'
 retries = 1
 
@@ -53,7 +53,7 @@ retries = 1
 # The test waits up to 15 minutes for local SP1 execute, plus stack setup.
 # Debug-profile SP1 execute does not finish in that window; run with --release.
 [[profile.default.overrides]]
-filter = 'binary(eip8130)'
+filter = 'binary(base_tx)'
 retries = 0
 slow-timeout = { period = "5m", terminate-after = 5 }
 

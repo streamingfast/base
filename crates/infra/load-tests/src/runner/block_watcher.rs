@@ -19,7 +19,7 @@ use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types::{BlockId, BlockNumberOrTag};
 use base_common_network::Base;
 use futures::{StreamExt, stream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -31,6 +31,9 @@ const BLOCK_AVAILABILITY_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 const LIVE_CATCHUP_WINDOW: Duration = Duration::from_secs(16);
 /// Canonical blocks between live gas-calibration receipt samples.
 const LIVE_RECEIPT_SAMPLE_BLOCKS: u64 = 10;
+/// Every block's receipts are sampled until this many measured transactions have receipt gas,
+/// so the pacing gas estimate converges in the first blocks even at low transaction rates.
+const LIVE_RECEIPT_WARMUP_TRANSACTIONS: u64 = 10_000;
 /// Maximum time to wait for a block watcher RPC request.
 const BLOCK_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time to wait for a block receipt RPC request.
@@ -59,8 +62,6 @@ pub struct BlockPulse {
     pub gas_used: u64,
     /// Block gas limit.
     pub gas_limit: u64,
-    /// Block base fee in wei.
-    pub base_fee: u128,
     /// Gas limit of this load test's transactions matched in the block.
     pub our_included_gas: u128,
     /// Predicted canonical boundary for this block.
@@ -149,19 +150,21 @@ pub struct BlockWatcher {
     results_tracker: ResultsTracker,
     block_time: Duration,
     pulse_tx: mpsc::Sender<InclusionPulse>,
+    base_fee: watch::Sender<u128>,
     cancel_token: CancellationToken,
 }
 
 impl BlockWatcher {
-    /// Creates a new [`BlockWatcher`].
+    /// Creates a new [`BlockWatcher`] that publishes each new head's base fee to `base_fee`.
     pub const fn new(
         provider: RootProvider<Base>,
         results_tracker: ResultsTracker,
         block_time: Duration,
         pulse_tx: mpsc::Sender<InclusionPulse>,
+        base_fee: watch::Sender<u128>,
         cancel_token: CancellationToken,
     ) -> Self {
-        Self { provider, results_tracker, block_time, pulse_tx, cancel_token }
+        Self { provider, results_tracker, block_time, pulse_tx, base_fee, cancel_token }
     }
 
     /// Spawns the watcher as a background task.
@@ -207,7 +210,7 @@ impl BlockWatcher {
             let mut availability_miss_logged = false;
             let mut required_retry = false;
             let latest = loop {
-                match self.fetch_latest_block_with_timeout(BLOCK_RPC_TIMEOUT).await {
+                match self.fetch_block(BlockNumberOrTag::Latest, BLOCK_RPC_TIMEOUT).await {
                     Ok(block) => {
                         if let Some(block) = block
                             && last_seen_block.is_none_or(|seen| block.observation.number > seen)
@@ -295,6 +298,7 @@ impl BlockWatcher {
 
             // Process and publish the newest block first. Confirmation recovery for any
             // missed intermediate blocks must not delay refilling for the next block.
+            self.base_fee.send_replace(latest.base_fee);
             let has_measured_pending = self.results_tracker.has_measured_pending(&latest.tx_hashes);
             let block_match =
                 self.results_tracker.on_new_block_hashes(latest.observation, latest.tx_hashes);
@@ -302,14 +306,13 @@ impl BlockWatcher {
                 number: latest_number,
                 gas_used: latest.gas_used,
                 gas_limit: latest.gas_limit,
-                base_fee: latest.base_fee,
                 our_included_gas: block_match.included_gas,
                 expected_boundary: pulse_expected_boundary,
                 observed_at: latest.observation.observed_at,
             };
             if self
                 .pulse_tx
-                .send(InclusionPulse::canonical(block_pulse, block_match.released_gas))
+                .send(InclusionPulse::canonical(block_pulse, block_match.included_gas))
                 .await
                 .is_err()
             {
@@ -317,7 +320,8 @@ impl BlockWatcher {
             }
 
             if has_measured_pending
-                && latest_number.is_multiple_of(LIVE_RECEIPT_SAMPLE_BLOCKS)
+                && (latest_number.is_multiple_of(LIVE_RECEIPT_SAMPLE_BLOCKS)
+                    || self.results_tracker.observed_gas().1 < LIVE_RECEIPT_WARMUP_TRANSACTIONS)
                 && let Ok(permit) = Arc::clone(&live_receipt_fetch).try_acquire_owned()
             {
                 let provider = self.provider.clone();
@@ -394,11 +398,8 @@ impl BlockWatcher {
                             ) => result,
                         };
                         match result {
-                            Ok(Some((number, hashes))) => {
-                                results_tracker.on_new_block_hashes(
-                                    BlockObservation { number, observed_at: Instant::now() },
-                                    hashes,
-                                );
+                            Ok(Some((observation, hashes))) => {
+                                results_tracker.on_new_block_hashes(observation, hashes);
                             }
                             Ok(None) => {}
                             Err(error) => {
@@ -429,7 +430,7 @@ impl BlockWatcher {
         let mut backoff = Duration::from_millis(100);
 
         while !self.cancel_token.is_cancelled() && started.elapsed() < budget {
-            match self.fetch_latest_block().await {
+            match self.fetch_block(BlockNumberOrTag::Latest, BLOCK_RPC_TIMEOUT).await {
                 Ok(Some(block)) => {
                     info!(tip = block.observation.number, "block watcher tip baseline established");
                     return Some(block);
@@ -456,17 +457,6 @@ impl BlockWatcher {
         None
     }
 
-    async fn fetch_latest_block(&self) -> std::result::Result<Option<ObservedBlock>, String> {
-        self.fetch_block(BlockNumberOrTag::Latest, BLOCK_RPC_TIMEOUT).await
-    }
-
-    async fn fetch_latest_block_with_timeout(
-        &self,
-        timeout: Duration,
-    ) -> std::result::Result<Option<ObservedBlock>, String> {
-        self.fetch_block(BlockNumberOrTag::Latest, timeout).await
-    }
-
     async fn fetch_block(
         &self,
         block: impl Into<BlockNumberOrTag>,
@@ -483,12 +473,19 @@ impl BlockWatcher {
         };
         let observed_at = Instant::now();
 
+        let base_fee = u128::from(block.header.base_fee_per_gas.unwrap_or_default());
         Ok(Some(ObservedBlock {
-            observation: BlockObservation { number: block.header.number, observed_at },
+            observation: BlockObservation {
+                number: block.header.number,
+                observed_at,
+                // Second-resolution fallbacks would put up to 999 ms of error into 10 ms buckets.
+                timestamp_ms: block.header.timestamp_ms,
+                base_fee,
+            },
             tx_hashes: block.transactions.hashes().collect(),
             gas_used: block.header.gas_used,
             gas_limit: block.header.gas_limit,
-            base_fee: u128::from(block.header.base_fee_per_gas.unwrap_or_default()),
+            base_fee,
             timestamp_ms: Self::block_timestamp_ms(&block),
         }))
     }
@@ -498,10 +495,11 @@ impl BlockWatcher {
         block.header.timestamp_ms.unwrap_or_else(|| block.header.timestamp.saturating_mul(1_000))
     }
 
+    /// Fetches one canonical block's observation and transaction hashes for catch-up scans.
     async fn fetch_block_hashes(
         provider: &RootProvider<Base>,
         block: BlockNumberOrTag,
-    ) -> std::result::Result<Option<(u64, Vec<TxHash>)>, String> {
+    ) -> std::result::Result<Option<(BlockObservation, Vec<TxHash>)>, String> {
         let block = tokio::time::timeout(BLOCK_RPC_TIMEOUT, async {
             provider.get_block_by_number(block).hashes().await
         })
@@ -512,7 +510,15 @@ impl BlockWatcher {
         let Some(block) = block else {
             return Ok(None);
         };
-        Ok(Some((block.header.number, block.transactions.hashes().collect())))
+        Ok(Some((
+            BlockObservation {
+                number: block.header.number,
+                observed_at: Instant::now(),
+                timestamp_ms: block.header.timestamp_ms,
+                base_fee: u128::from(block.header.base_fee_per_gas.unwrap_or_default()),
+            },
+            block.transactions.hashes().collect(),
+        )))
     }
 
     /// Converts a catch-up duration to a block count, rounding partial blocks up.

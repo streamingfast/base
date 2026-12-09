@@ -102,7 +102,7 @@ fn run_evm2(fixture: &Fixture, upgrade: BaseUpgrade) -> Outcome {
     let mut evm = Evm::new(
         spec,
         BlockEnv::<BaseEvmTypes>::default(),
-        BaseEvmTypes::tx_registry(),
+        BaseEvmTypes::tx_registry(spec),
         db,
         Precompiles::base(spec.into()),
     );
@@ -353,6 +353,33 @@ fn parity_halted_call_with_value_rolls_back_transfer() {
         input: vec![],
         is_system: false,
         compare: vec![(SENDER, vec![]), (target, vec![])],
+    });
+}
+
+#[test]
+fn parity_value_exceeding_post_mint_balance_charges_full_gas_limit() {
+    // The sender holds only the 1_000 minted wei but sends 5_000. The OP-stack treats the failed
+    // top-level transfer as a failed deposit charged the full gas limit, for calls and creates.
+    let target = Address::repeat_byte(0x66);
+    assert_parity(Fixture {
+        seed: vec![],
+        to: TxKind::Call(target),
+        mint: 1_000,
+        value: U256::from(5_000),
+        gas_limit: 200_000,
+        input: vec![],
+        is_system: false,
+        compare: vec![(SENDER, vec![]), (target, vec![])],
+    });
+    assert_parity(Fixture {
+        seed: vec![],
+        to: TxKind::Create,
+        mint: 1_000,
+        value: U256::from(5_000),
+        gas_limit: 200_000,
+        input: vec![0x60, 0x00, 0x60, 0x00, 0xf3],
+        is_system: false,
+        compare: vec![(SENDER, vec![]), (SENDER.create(0), vec![])],
     });
 }
 

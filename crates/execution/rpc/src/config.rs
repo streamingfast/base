@@ -7,7 +7,7 @@ use alloy_eips::{
     eip7840::BlobParams,
     eip7910::{EthConfig, EthForkConfig, SystemContract},
 };
-use base_common_chains::Upgrades;
+use base_common_chains::{BaseFeature, Upgrades};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
 use reth_evm::ConfigureEvm;
@@ -34,14 +34,18 @@ fn sanitize_system_contracts_for_fork(chain_spec: &impl Upgrades, fork_config: &
     let activation_time = fork_config.activation_time;
 
     fork_config.system_contracts.retain(|contract, _| match contract {
-        SystemContract::BeaconRoots => chain_spec.is_ecotone_active_at_timestamp(activation_time),
+        SystemContract::BeaconRoots => {
+            chain_spec.is_feature_active_at_timestamp(BaseFeature::BeaconRoots, activation_time)
+        }
         SystemContract::HistoryStorage => {
-            chain_spec.is_isthmus_active_at_timestamp(activation_time)
+            chain_spec.is_feature_active_at_timestamp(BaseFeature::HistoryStorage, activation_time)
         }
         // Base does not support L1-style deposit, consolidation, or withdrawal request contracts.
         SystemContract::ConsolidationRequestPredeploy
         | SystemContract::DepositContract
-        | SystemContract::WithdrawalRequestPredeploy => false,
+        | SystemContract::WithdrawalRequestPredeploy
+        | SystemContract::BuilderDepositContract
+        | SystemContract::BuilderExitContract => false,
         SystemContract::Other(_) => true,
     });
 }
@@ -134,8 +138,12 @@ mod tests {
 
     use super::{sanitize_system_contracts_for_fork, zero_blob_params};
 
-    fn prague_system_contracts() -> BTreeMap<SystemContract, alloy_primitives::Address> {
-        SystemContract::cancun().into_iter().chain(SystemContract::prague(None)).collect()
+    fn ethereum_system_contracts() -> BTreeMap<SystemContract, alloy_primitives::Address> {
+        SystemContract::cancun()
+            .into_iter()
+            .chain(SystemContract::prague(None))
+            .chain(SystemContract::amsterdam())
+            .collect()
     }
 
     fn fork_config(activation_time: u64) -> EthForkConfig {
@@ -145,7 +153,7 @@ mod tests {
             chain_id: 1,
             fork_id: Default::default(),
             precompiles: Default::default(),
-            system_contracts: prague_system_contracts(),
+            system_contracts: ethereum_system_contracts(),
         }
     }
 

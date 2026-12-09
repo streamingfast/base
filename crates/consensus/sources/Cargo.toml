@@ -20,7 +20,7 @@ workspace = true
 alloy-transport.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-client.workspace = true
-alloy-transport-http = { workspace = true, features = ["reqwest", "reqwest-rustls-tls", "hyper", "hyper-tls"] }
+alloy-transport-http = { workspace = true, features = ["reqwest", "reqwest-rustls-tls"] }
 
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
@@ -39,7 +39,6 @@ notify.workspace = true
 rustls.workspace = true
 serde = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["full"] }
-serde_json = { workspace = true, features = ["std"] }
 
 [features]
 default = []

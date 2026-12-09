@@ -6,13 +6,12 @@ use base_builder_metering::{
     DEFAULT_METERING_STORE_MAX_CAPACITY, DEFAULT_METERING_STORE_TTL_SECS, MeteringStore,
     MeteringStoreExtension,
 };
-use base_execution_eip8130_rpc_node::{Eip8130RpcExtension, Eip8130RpcMode};
+use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
+use base_execution_payer_rpc::{PayerRpcConfig, PayerRpcExtension};
 use base_execution_payload_builder::{
     NoopMeteringProvider, REJECTION_CACHE_MAX_CAPACITY, REJECTION_CACHE_TTL, RejectionCache,
     ResourceMeteringConfig, SharedMeteringProvider,
 };
-use base_flashblocks::FlashblocksConfig;
-use base_flashblocks_node::FlashblocksExtension;
 use base_metering::{MeteredOpcodes, MeteringConfig, MeteringExtension};
 use base_node_core::{HasRollupArgs, RollupArgs};
 use base_node_runner::{BaseNodeBuilder, BaseNodeRunner, LaunchedBaseNode, PayloadServiceBuilder};
@@ -26,10 +25,8 @@ use base_shadow_indexer_db::{
     DEFAULT_DATABASE, DEFAULT_PORT, DEFAULT_USERNAME, PgConnectionParams, ShadowDbConfig,
 };
 use base_tx_forwarding::{
-    DEFAULT_FIFO_PERCENT, DEFAULT_INLINE_SIMULATION_QUEUE_CAPACITY,
-    DEFAULT_INLINE_SIMULATION_TIMEOUT_MS, DEFAULT_INLINE_SIMULATION_WORKERS,
-    DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_RPS, DEFAULT_RESEND_AFTER_MS, TxForwardingConfig,
-    TxForwardingExtension,
+    DEFAULT_FIFO_PERCENT, DEFAULT_MAX_BATCH_SIZE, DEFAULT_MAX_RPS, DEFAULT_RESEND_AFTER_MS,
+    TxForwardingConfig, TxForwardingExtension,
 };
 use base_txpool_rpc::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
@@ -56,8 +53,8 @@ pub struct MeteringArgs {
     /// (`base-reth-node`, `base execution`, `base rpc`). Their native payload
     /// builder throttles transactions against resource-unit budgets only when
     /// this is set and `--payload.resource-metering-schedule` is a non-empty
-    /// file. `base-builder` and `base sequencer` gate both Flashblocks metering
-    /// and the native schedule on `--builder.enable-resource-metering` instead.
+    /// file. `base-builder` and `base sequencer` gate the native schedule on
+    /// `--builder.enable-resource-metering` instead.
     #[arg(long = "enable-metering", env = "ENABLE_METERING", value_name = "ENABLE_METERING")]
     pub enable_metering: bool,
 
@@ -81,14 +78,6 @@ pub struct MeteringArgs {
     /// Deprecated and ignored. Kept so older deployment configurations remain accepted.
     #[arg(long = "metering.da-bytes", requires = "enable_metering", hide = true)]
     pub metering_da_bytes: Option<u64>,
-
-    /// Deprecated and ignored. Kept so older deployment configurations remain accepted.
-    #[arg(
-        long = "metering.target-flashblocks-per-block",
-        requires = "enable_metering",
-        hide = true
-    )]
-    pub metering_target_flashblocks_per_block: Option<usize>,
 
     /// Resource-unit schedule used to throttle transactions in the native
     /// payload builder.
@@ -296,31 +285,6 @@ pub struct RpcStandardNodeArgs {
     )]
     pub rpc_forwarding_endpoint: Option<String>,
 
-    /// A URL pointing to a secure websocket subscription that streams out flashblocks.
-    ///
-    /// If given, the flashblocks are received to build pending block. All request with "pending"
-    /// block tag will use the pending state based on flashblocks.
-    #[arg(long, alias = "websocket-url")]
-    pub flashblocks_url: Option<Url>,
-
-    /// The max pending blocks depth.
-    #[arg(
-        long = "max-pending-blocks-depth",
-        value_name = "MAX_PENDING_BLOCKS_DEPTH",
-        default_value = "3"
-    )]
-    pub max_pending_blocks_depth: u64,
-
-    /// Interval between flashblocks upstream websocket ping frames.
-    #[arg(
-        long = "flashblocks.ping-interval",
-        value_name = "FLASHBLOCKS_PING_INTERVAL",
-        default_value = "30s",
-        value_parser = humantime::parse_duration,
-        requires = "flashblocks_url"
-    )]
-    pub flashblocks_ping_interval: Duration,
-
     /// Enable transaction tracing for mempool-to-block timing analysis
     #[arg(long = "enable-transaction-tracing", value_name = "ENABLE_TRANSACTION_TRACING")]
     pub enable_transaction_tracing: bool,
@@ -380,6 +344,19 @@ pub struct RpcStandardNodeArgs {
     )]
     pub validity_max_expiry_secs: u64,
 
+    /// Serve `payer_getTerms` and `payer_sendTransaction`, forwarding them to the sequencer URL,
+    /// which routes them to the payer.
+    ///
+    /// Off by default, so a node relays wallet payer traffic only when its operator opts in.
+    /// Setting `--rollup.payer` also enables them.
+    #[arg(long = "rollup.payer-enabled")]
+    pub payer_enabled: bool,
+
+    /// Payer service URL for `payer_getTerms` and `payer_sendTransaction`, in place of the
+    /// sequencer URL. Enables those methods.
+    #[arg(long = "rollup.payer", value_name = "PAYER_URL")]
+    pub payer_url: Option<String>,
+
     /// Builder RPC endpoints for transaction forwarding (one forwarder per URL), used by mempool nodes
     #[arg(
         long = "builder-rpc-urls",
@@ -407,7 +384,9 @@ pub struct RpcStandardNodeArgs {
     )]
     pub tx_forwarding_batch_size: usize,
 
-    /// Maximum RPC requests per second per forwarder (0 = unlimited).
+    /// Average RPC requests per second per forwarder (0 = unlimited). After an idle second sends
+    /// go out with little spacing, which grows as the second's budget is spent, so a one-second
+    /// window can carry up to twice as many.
     #[arg(
         long = "tx-forwarding-max-rps",
         value_name = "TX_FORWARDING_MAX_RPS",
@@ -441,45 +420,32 @@ pub struct RpcStandardNodeArgs {
     )]
     pub tx_forwarding_queue_capacity: Option<usize>,
 
-    /// Send each forwarding batch as one `base_insertValidatedTransactions` call.
-    ///
-    /// The builder admits the batch as one pool batch instead of one call per transaction. Every
-    /// builder in `--builder-rpc-urls` must serve that method before this is enabled.
-    #[arg(long = "tx-forwarding-batched-insert", requires = "enable_tx_forwarding")]
+    /// Deprecated and ignored: forwarding batches always use `base_insertValidatedTransactions`.
+    /// Kept so older deployment configurations remain accepted.
+    #[arg(long = "tx-forwarding-batched-insert", requires = "enable_tx_forwarding", hide = true)]
     pub tx_forwarding_batched_insert: bool,
+}
 
-    /// Run `meter_bundle` on the mempool node before inserting into the forwarding pool.
-    ///
-    /// Has no effect until the sim-worker path is wired; keep off in production.
-    #[arg(long = "enable-inline-simulation", requires = "enable_tx_forwarding")]
-    pub enable_inline_simulation: bool,
+impl RpcStandardNodeArgs {
+    /// Payer proxy target, or `None` unless `--rollup.payer-enabled` or `--rollup.payer` is set.
+    /// `--rollup.payer` wins; otherwise the sequencer URL is used when it is HTTP, since the
+    /// payer client cannot speak websocket. Sequencer headers are sent only to the sequencer.
+    fn payer_upstream(&self) -> Option<PayerRpcConfig> {
+        let sequencer = self.rollup_args.sequencer.clone();
+        let upstream_url = self.payer_url.clone().or_else(|| {
+            sequencer.clone().filter(|url| self.payer_enabled && Self::is_http_url(url))
+        })?;
+        let via_sequencer = self.payer_url.is_none() || self.payer_url == sequencer;
+        let upstream_headers =
+            if via_sequencer { self.rollup_args.sequencer_headers.clone() } else { Vec::new() };
+        Some(PayerRpcConfig { upstream_url, upstream_headers })
+    }
 
-    /// Number of in-process `meter_bundle` workers.
-    #[arg(
-        long = "inline-simulation-workers",
-        value_name = "INLINE_SIMULATION_WORKERS",
-        default_value_t = DEFAULT_INLINE_SIMULATION_WORKERS,
-        requires = "enable_inline_simulation"
-    )]
-    pub inline_simulation_workers: usize,
-
-    /// Bounded queue of txs waiting for `meter_bundle`.
-    #[arg(
-        long = "inline-simulation-queue-capacity",
-        value_name = "INLINE_SIMULATION_QUEUE_CAPACITY",
-        default_value_t = DEFAULT_INLINE_SIMULATION_QUEUE_CAPACITY,
-        requires = "enable_inline_simulation"
-    )]
-    pub inline_simulation_queue_capacity: usize,
-
-    /// Per-transaction `meter_bundle` timeout in milliseconds.
-    #[arg(
-        long = "inline-simulation-timeout-ms",
-        value_name = "INLINE_SIMULATION_TIMEOUT_MS",
-        default_value_t = DEFAULT_INLINE_SIMULATION_TIMEOUT_MS,
-        requires = "enable_inline_simulation"
-    )]
-    pub inline_simulation_timeout_ms: u64,
+    fn is_http_url(url: &str) -> bool {
+        url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
+    }
 }
 
 impl From<RpcStandardNodeArgs> for StandardNodeArgs {
@@ -579,15 +545,6 @@ impl HasRollupArgs for StandardNodeArgs {
     }
 }
 
-impl From<&StandardNodeArgs> for Option<FlashblocksConfig> {
-    fn from(args: &StandardNodeArgs) -> Self {
-        args.rpc.flashblocks_url.clone().map(|url| {
-            FlashblocksConfig::new(url, args.rpc.max_pending_blocks_depth)
-                .with_subscriber_ping_interval(args.rpc.flashblocks_ping_interval)
-        })
-    }
-}
-
 impl From<&StandardNodeArgs> for TxForwardingConfig {
     fn from(args: &StandardNodeArgs) -> Self {
         if !args.rpc.enable_tx_forwarding || args.rpc.builder_rpc_urls.is_empty() {
@@ -601,11 +558,6 @@ impl From<&StandardNodeArgs> for TxForwardingConfig {
             .with_max_rps(args.rpc.tx_forwarding_max_rps)
             .with_fifo_percent(args.rpc.tx_forwarding_fifo_percent)
             .with_queue_capacity(args.rpc.tx_forwarding_queue_capacity)
-            .with_batched_insert(args.rpc.tx_forwarding_batched_insert)
-            .with_inline_simulation(args.rpc.enable_inline_simulation)
-            .with_inline_simulation_workers(args.rpc.inline_simulation_workers)
-            .with_inline_simulation_queue_capacity(args.rpc.inline_simulation_queue_capacity)
-            .with_inline_simulation_timeout_ms(args.rpc.inline_simulation_timeout_ms)
     }
 }
 
@@ -720,7 +672,7 @@ impl StandardBaseRethNode {
         let provider: SharedMeteringProvider = if resource_metering_enabled
             && args.metering.resource_metering.resource_metering_schedule.is_some()
         {
-            // Shared defaults with the Flashblocks builder CLI.
+            // Shared defaults with the builder CLI.
             let store: SharedMeteringProvider = Arc::new(MeteringStore::new(
                 true,
                 DEFAULT_METERING_STORE_MAX_CAPACITY as usize,
@@ -745,8 +697,6 @@ impl StandardBaseRethNode {
         runner =
             runner.with_resource_metering(resource_metering).with_rejection_cache(rejection_cache);
 
-        // Create flashblocks config first so we can share its state with metering.
-        let flashblocks_config: Option<FlashblocksConfig> = (&args).into();
         let transaction_event_env = TransactionEventEnv::read();
         let transaction_event_writer_config =
             transaction_event_writer_config(&args.rpc, &transaction_event_env)?;
@@ -758,17 +708,14 @@ impl StandardBaseRethNode {
             tracing::warn!(error = %err, "transaction event journal disabled");
         }
 
-        // Feature extensions. Several use `replace_configured` (which is overwrite,
-        // not compose) on overlapping RPC methods, so install order would otherwise
-        // silently decide which one wins. Coordination is enforced by self-gating:
-        //   - FlashblocksExtension: registers eth_getTransactionCount (and others)
-        //     iff flashblocks is enabled.
-        //   - Eip8130RpcExtension: registers eth_getTransactionCount iff flashblocks
-        //     is NOT (see `Eip8130RpcMode` below).
+        // Feature extensions. `replace_configured` overwrites rather than composes
+        // RPC methods, so each overridden method must have exactly one owner:
+        //   - TxBaseRpcExtension: owns eth_getTransactionCount, eth_estimateGas
+        //     and eth_call.
         //   - ProofsHistoryExtension: registers eth_getProof variants (disjoint from
         //     the above, so it can sit anywhere in the chain).
-        // New extensions touching the same RPC methods MUST be added to this
-        // coordination scheme rather than relying on install order.
+        // New extensions touching the same RPC methods MUST coordinate ownership
+        // here rather than relying on install order.
         runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig {
             sequencer_rpc: args.rpc.rollup_args.sequencer.clone(),
         });
@@ -778,16 +725,20 @@ impl StandardBaseRethNode {
                 || transaction_event_env.enabled,
             tracing_logs_enabled: args.rpc.enable_transaction_tracing_logs,
             transaction_event_node_role: transaction_event_node_role(),
-            flashblocks_config: flashblocks_config.clone(),
         });
 
         if args.metering.metering_execution_time_us.is_some()
             || args.metering.metering_state_root_time_us.is_some()
             || args.metering.metering_gas_limit.is_some()
             || args.metering.metering_da_bytes.is_some()
-            || args.metering.metering_target_flashblocks_per_block.is_some()
         {
             warn!("deprecated metering resource limit flags are ignored");
+        }
+
+        if args.rpc.tx_forwarding_batched_insert {
+            warn!(
+                "deprecated --tx-forwarding-batched-insert is ignored; batched inserts are always on"
+            );
         }
 
         let metering_config = if args.metering.enable_metering {
@@ -802,10 +753,7 @@ impl StandardBaseRethNode {
             }
             .with_all_precompiles();
 
-            flashblocks_config
-                .clone()
-                .map_or_else(MeteringConfig::enabled, MeteringConfig::with_flashblocks)
-                .with_metered_opcodes(metered_opcodes)
+            MeteringConfig::enabled().with_metered_opcodes(metered_opcodes)
         } else {
             MeteringConfig::disabled()
         };
@@ -825,20 +773,21 @@ impl StandardBaseRethNode {
                         .sequencer
                         .clone()
                         .filter(|_| !args.rpc.enable_tx_forwarding),
-                    sequencer_headers: args.rpc.rollup_args.sequencer_headers,
+                    sequencer_headers: args.rpc.rollup_args.sequencer_headers.clone(),
                 },
             );
         }
         runner.install_ext::<TxForwardingExtension>(tx_forwarding_config);
+        if let Some(payer) = args.rpc.payer_upstream() {
+            runner.install_ext::<PayerRpcExtension>(payer);
+        } else if args.rpc.payer_enabled {
+            warn!(
+                "payer RPC proxy disabled: --rollup.payer-enabled needs an HTTP sequencer URL or --rollup.payer"
+            );
+        }
         runner.install_ext::<ProofsHistoryExtension>(rollup_args.clone());
         Self::install_upgrade_signal_runtime_extension(&mut runner, &rollup_args)?;
-        let eip8130_rpc_mode = if flashblocks_config.is_some() {
-            Eip8130RpcMode::Defer
-        } else {
-            Eip8130RpcMode::Register
-        };
-        runner.install_ext::<FlashblocksExtension>(flashblocks_config);
-        runner.install_ext::<Eip8130RpcExtension>(eip8130_rpc_mode);
+        runner.install_ext::<TxBaseRpcExtension>(());
         Ok(runner)
     }
 
@@ -1016,9 +965,6 @@ mod tests {
         RpcStandardNodeArgs {
             rollup_args: RollupArgs::default(),
             rpc_forwarding_endpoint: None,
-            flashblocks_url: None,
-            max_pending_blocks_depth: 3,
-            flashblocks_ping_interval: Duration::from_secs(30),
             enable_transaction_tracing: false,
             enable_transaction_tracing_logs: false,
             enable_transaction_event_journal: false,
@@ -1034,69 +980,78 @@ mod tests {
             tx_forwarding_fifo_percent: DEFAULT_FIFO_PERCENT,
             tx_forwarding_queue_capacity: None,
             tx_forwarding_batched_insert: false,
-            enable_inline_simulation: false,
-            inline_simulation_workers: DEFAULT_INLINE_SIMULATION_WORKERS,
-            inline_simulation_queue_capacity: DEFAULT_INLINE_SIMULATION_QUEUE_CAPACITY,
-            inline_simulation_timeout_ms: DEFAULT_INLINE_SIMULATION_TIMEOUT_MS,
+            payer_enabled: false,
+            payer_url: None,
         }
+    }
+
+    #[test]
+    fn payer_methods_are_off_unless_enabled_or_given_a_payer() {
+        let mut args = default_rpc_standard_node_args();
+        args.rollup_args.sequencer = Some("http://sequencer".into());
+        assert!(args.payer_upstream().is_none());
+
+        args.payer_enabled = true;
+        assert_eq!(args.payer_upstream().expect("enabled").upstream_url, "http://sequencer");
+
+        args.payer_enabled = false;
+        args.payer_url = Some("http://payer".into());
+        assert_eq!(args.payer_upstream().expect("payer url").upstream_url, "http://payer");
+
+        let parse = |flags: &[&str]| {
+            CommandParser::<RpcStandardNodeArgs>::try_parse_from(
+                ["reth"].iter().chain(flags).copied(),
+            )
+            .map(|parsed| parsed.args.payer_enabled)
+        };
+        assert!(!parse(&[]).unwrap());
+        assert!(parse(&["--rollup.payer-enabled"]).unwrap());
+    }
+
+    #[test]
+    fn payer_upstream_sends_sequencer_headers_only_to_the_sequencer() {
+        let mut args = default_rpc_standard_node_args();
+        args.payer_enabled = true;
+        assert!(args.payer_upstream().is_none());
+
+        args.rollup_args.sequencer = Some("http://sequencer".into());
+        args.rollup_args.sequencer_headers = vec!["X-Demo=1".into()];
+        assert_eq!(
+            args.payer_upstream(),
+            Some(PayerRpcConfig {
+                upstream_url: "http://sequencer".into(),
+                upstream_headers: vec!["X-Demo=1".into()],
+            })
+        );
+
+        args.payer_url = Some("http://payer".into());
+        let upstream = args.payer_upstream().expect("payer url");
+        assert_eq!(upstream.upstream_url, "http://payer");
+        assert!(upstream.upstream_headers.is_empty());
+    }
+
+    #[test]
+    fn payer_upstream_skips_a_websocket_sequencer() {
+        let mut args = default_rpc_standard_node_args();
+        args.payer_enabled = true;
+        args.rollup_args.sequencer = Some("ws://sequencer:8546".into());
+        assert!(args.payer_upstream().is_none());
+
+        args.rollup_args.sequencer = Some("HTTPS://sequencer".into());
+        assert_eq!(
+            args.payer_upstream().expect("https sequencer").upstream_url,
+            "HTTPS://sequencer"
+        );
+
+        args.rollup_args.sequencer = Some("ws://sequencer:8546".into());
+        args.payer_url = Some("http://payer".into());
+        assert_eq!(args.payer_upstream().expect("payer url").upstream_url, "http://payer");
     }
 
     #[test]
     fn standard_node_args_provides_embedded_rollup_args() {
         let args = StandardNodeArgs::from(default_rpc_standard_node_args());
         assert!(std::ptr::eq(args.rollup_args(), &args.rpc.rollup_args));
-    }
-
-    #[test]
-    fn test_flashblocks_ping_interval_defaults_to_30_seconds() {
-        let args = CommandParser::<RpcStandardNodeArgs>::parse_from([
-            "reth",
-            "--flashblocks-url",
-            "wss://example.com/ws",
-        ])
-        .args;
-
-        assert_eq!(args.flashblocks_ping_interval, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn test_flashblocks_ping_interval_defaults_without_flashblocks_url() {
-        let args = CommandParser::<RpcStandardNodeArgs>::try_parse_from(["reth"])
-            .expect("default args should parse without flashblocks enabled")
-            .args;
-
-        assert_eq!(args.flashblocks_url, None);
-        assert_eq!(args.flashblocks_ping_interval, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn test_flashblocks_ping_interval_requires_flashblocks_url() {
-        let error = CommandParser::<RpcStandardNodeArgs>::try_parse_from([
-            "reth",
-            "--flashblocks.ping-interval",
-            "45s",
-        ])
-        .expect_err("ping interval should require flashblocks url");
-
-        assert!(error.to_string().contains("--flashblocks-url"));
-    }
-
-    #[test]
-    fn test_flashblocks_ping_interval_flows_into_config() {
-        let args = CommandParser::<RpcStandardNodeArgs>::parse_from([
-            "reth",
-            "--flashblocks-url",
-            "wss://example.com/ws",
-            "--flashblocks.ping-interval",
-            "45s",
-        ])
-        .args;
-
-        let standard_args = StandardNodeArgs::from(args);
-        let config: FlashblocksConfig = Option::<FlashblocksConfig>::from(&standard_args)
-            .expect("flashblocks config should exist");
-
-        assert_eq!(config.subscriber_ping_interval, Duration::from_secs(45));
     }
 
     #[test]
@@ -1159,7 +1114,6 @@ mod tests {
         assert_eq!(standard_args.rpc.validity_max_expiry_secs, DEFAULT_MAX_VALIDITY_EXPIRY_SECS);
         assert!(!config.enabled);
         assert!(config.builder_urls.is_empty());
-        assert!(!config.inline_simulation);
     }
 
     #[test]
@@ -1213,81 +1167,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_simulation_requires_forwarding() {
-        let error = CommandParser::<StandardNodeArgs>::try_parse_from([
-            "base-reth",
-            "--enable-inline-simulation",
-        ])
-        .expect_err("inline simulation should require forwarding");
-
-        assert!(error.to_string().contains("--enable-tx-forwarding"));
-    }
-
-    #[test]
-    fn inline_simulation_workers_require_enable_flag() {
-        let error = CommandParser::<StandardNodeArgs>::try_parse_from([
-            "base-reth",
-            "--enable-tx-forwarding",
-            "--builder-rpc-urls",
-            "http://localhost:8545",
-            "--inline-simulation-workers",
-            "8",
-        ])
-        .expect_err("worker count should require --enable-inline-simulation");
-
-        assert!(error.to_string().contains("--enable-inline-simulation"));
-    }
-
-    #[test]
-    fn forwarding_without_inline_simulation_stays_off() {
-        let args = CommandParser::<StandardNodeArgs>::parse_from([
-            "base-reth",
-            "--enable-tx-forwarding",
-            "--builder-rpc-urls",
-            "http://localhost:8545",
-        ])
-        .args;
-        let config = TxForwardingConfig::from(&args);
-
-        assert!(config.enabled);
-        assert!(!config.inline_simulation);
-        assert_eq!(config.inline_simulation_workers, DEFAULT_INLINE_SIMULATION_WORKERS);
-        assert_eq!(
-            config.inline_simulation_queue_capacity,
-            DEFAULT_INLINE_SIMULATION_QUEUE_CAPACITY
-        );
-        assert_eq!(config.inline_simulation_timeout_ms, DEFAULT_INLINE_SIMULATION_TIMEOUT_MS);
-    }
-
-    #[test]
-    fn parses_inline_simulation_flags() {
-        let args = CommandParser::<StandardNodeArgs>::parse_from([
-            "base-reth",
-            "--enable-tx-forwarding",
-            "--builder-rpc-urls",
-            "http://localhost:8545",
-            "--enable-inline-simulation",
-            "--inline-simulation-workers",
-            "8",
-            "--inline-simulation-queue-capacity",
-            "32",
-            "--inline-simulation-timeout-ms",
-            "500",
-        ])
-        .args;
-        let config = TxForwardingConfig::from(&args);
-
-        assert!(args.rpc.enable_inline_simulation);
-        assert_eq!(args.rpc.inline_simulation_workers, 8);
-        assert_eq!(args.rpc.inline_simulation_queue_capacity, 32);
-        assert_eq!(args.rpc.inline_simulation_timeout_ms, 500);
-        assert!(config.inline_simulation);
-        assert_eq!(config.inline_simulation_workers, 8);
-        assert_eq!(config.inline_simulation_queue_capacity, 32);
-        assert_eq!(config.inline_simulation_timeout_ms, 500);
-    }
-
-    #[test]
     fn forwarding_lane_flags_reach_the_config() {
         let defaults = TxForwardingConfig::from(
             &CommandParser::<StandardNodeArgs>::parse_from([
@@ -1308,17 +1187,32 @@ mod tests {
                 "35",
                 "--tx-forwarding-queue-capacity",
                 "64",
-                "--tx-forwarding-batched-insert",
             ])
             .args,
         );
 
         assert_eq!(defaults.fifo_percent, DEFAULT_FIFO_PERCENT);
         assert_eq!(defaults.queue_capacity, None);
-        assert!(!defaults.batched_insert);
         assert_eq!(configured.fifo_percent, 35);
         assert_eq!(configured.queue_capacity, Some(64));
-        assert!(configured.batched_insert);
+    }
+
+    #[test]
+    fn deprecated_batched_insert_flag_remains_accepted() {
+        let args = CommandParser::<StandardNodeArgs>::parse_from([
+            "base-reth",
+            "--enable-tx-forwarding",
+            "--builder-rpc-urls",
+            "http://localhost:8545",
+            "--tx-forwarding-batched-insert",
+        ])
+        .args;
+
+        assert!(args.rpc.tx_forwarding_batched_insert);
+        assert_eq!(
+            TxForwardingConfig::from(&args).builder_urls,
+            vec![Url::parse("http://localhost:8545").unwrap()]
+        );
     }
 
     #[test]
@@ -1600,8 +1494,6 @@ mod tests {
             "30000000",
             "--metering.da-bytes",
             "1572860",
-            "--metering.target-flashblocks-per-block",
-            "4",
         ])
         .args;
 
@@ -1609,7 +1501,6 @@ mod tests {
         assert_eq!(args.metering.metering_state_root_time_us, Some(1_000_000));
         assert_eq!(args.metering.metering_gas_limit, Some(30_000_000));
         assert_eq!(args.metering.metering_da_bytes, Some(1_572_860));
-        assert_eq!(args.metering.metering_target_flashblocks_per_block, Some(4));
         assert!(args.metering.resource_metering.resource_metering_schedule.is_none());
 
         let config = ResourceMeteringConfig::from_parts(

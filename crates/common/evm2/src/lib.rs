@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+pub use base_common_genesis::BaseFeature;
+
 mod spec;
 pub use spec::BaseSpecId;
 
@@ -23,14 +25,12 @@ mod precompiles;
 mod executor;
 pub use executor::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BlockExecutionResult, BlockGasLimitExceeded,
-    CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError,
+    CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError, TxBaseExecutionUnsupported,
 };
 
 mod registry;
 
-pub use base_common_eip8130::{
-    AuthWireForm, Eip8130GasSchedule, IntrinsicGas, IntrinsicGasError, IntrinsicGasInput,
-};
+pub use base_common_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 
 mod nonce_manager;
 pub use nonce_manager::{NonceManager, NonceOverflow};

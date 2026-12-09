@@ -51,7 +51,13 @@ impl RecentlySent {
             self.prune_expired();
         }
 
-        self.seen.get(hash).is_some_and(|entry| Instant::now() < self.due(entry))
+        self.resend_due(hash).is_some_and(|due| Instant::now() < due)
+    }
+
+    /// Returns when a transaction sent earlier is or was due for a resend, or `None` if it has no
+    /// entry. An entry lasts at least `resend_after` past its due time; see [`RecentlySent`].
+    pub(super) fn resend_due(&self, hash: &B256) -> Option<Instant> {
+        self.seen.get(hash).map(|entry| self.due(entry))
     }
 
     /// Returns `true` if the hash has an entry, which lasts at least `resend_after` past its due
@@ -191,6 +197,22 @@ mod tests {
         tracker.mark_failed(&B256::random());
 
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn resend_due_follows_the_entry_schedule() {
+        let mut tracker = RecentlySent::new(WINDOW, HOLD);
+        let (standard, validity) = (B256::random(), B256::random());
+        let before = Instant::now();
+
+        tracker.mark_sent(standard, false);
+        tracker.mark_sent(validity, true);
+
+        let after = Instant::now();
+        let due = tracker.resend_due(&standard).unwrap();
+        assert!(due >= before + WINDOW && due <= after + WINDOW);
+        let due = tracker.resend_due(&validity).unwrap();
+        assert!(due >= before + HOLD && due <= after + HOLD);
     }
 
     #[test]

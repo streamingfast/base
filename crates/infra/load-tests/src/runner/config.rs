@@ -8,6 +8,7 @@ use url::Url;
 use crate::{
     config::{OsakaTarget, ValiditySigningMode},
     utils::{BaselineError, Result},
+    workload::UniswapV3Hop,
 };
 
 /// Source for a validity predicate's address, resolved per transaction at
@@ -125,17 +126,6 @@ pub enum ValidityPredicateTemplate {
         /// Right-hand comparison bound (absolute value or runtime offset).
         bound: BlockNumberBound,
     },
-    /// Flashblock-index comparison template.
-    ///
-    /// Carries no address or slot: the flashblock being built is read from the
-    /// builder's context, so this template resolves to the same predicate for
-    /// every transaction.
-    FlashblockIndex {
-        /// Comparison operator.
-        op: ValidityOperator,
-        /// Right-hand comparison value.
-        value: U256,
-    },
 }
 
 /// Configuration for a single transaction type with its weight.
@@ -154,6 +144,13 @@ pub struct TxConfig {
 pub enum TxType {
     /// Simple ETH transfer.
     Transfer,
+    /// EIP-8430 EOA self-pay ETH transfer (requires Everest activation).
+    Eip8430Transfer,
+    /// Facilitator-paid real USDC EIP-3009 settlement.
+    X402 {
+        /// Snapshot signing state shared across calibration and measured generators.
+        context: std::sync::Arc<std::sync::OnceLock<crate::workload::X402Context>>,
+    },
     /// ETH transfer with random calldata.
     Calldata {
         /// Maximum calldata size in bytes.
@@ -172,11 +169,34 @@ pub enum TxType {
         contract: Address,
         /// Number of storage slots to write per transaction.
         slots_per_tx: u32,
+        /// Mean fraction of written slots that are fresh.
+        new_slot_ratio: f64,
     },
     /// Deterministic `DoubleCounter` `increment()` call.
     DoubleCounter {
         /// `DoubleCounter` contract address.
         contract: Address,
+    },
+    /// Batched real-token transfers through Disperse.
+    TokenMove {
+        /// Number of token transfers per transaction.
+        transfers_per_tx: u32,
+        /// Token and recipients shared across calibration and measured generators.
+        context: std::sync::Arc<std::sync::OnceLock<crate::workload::TokenMoveContext>>,
+    },
+    /// ERC-4337 `handleOps` stand-in bundling signed ops.
+    AaBundle {
+        /// Signed ops per bundle transaction.
+        ops_per_bundle: u32,
+        /// Random calldata bytes appended to each bundle.
+        padding_bytes: u32,
+    },
+    /// Call with an unimplemented selector that reverts at dispatch while reserving `gas_limit`.
+    RevertArb {
+        /// Contract whose selector dispatch rejects the call.
+        contract: Address,
+        /// Declared gas limit carried by every reverting arb.
+        gas_limit: u64,
     },
     /// Precompile call.
     Precompile {
@@ -199,6 +219,8 @@ pub enum TxType {
     },
     /// Uniswap V3 style swap.
     UniswapV3 {
+        /// Batch approval and swap in a native EIP-8430 envelope.
+        native: bool,
         /// Router contract address.
         router: Address,
         /// Input token address.
@@ -215,6 +237,10 @@ pub enum TxType {
         reverse_min_amount: U256,
         /// Maximum amount when swapping `token_out` to `token_in`.
         reverse_max_amount: U256,
+        /// Replaces the reverse range with the forward range priced at the pool before the run.
+        derive_reverse_amounts: bool,
+        /// Intermediate tokens for a multi-hop route; empty for a single pool.
+        via: Vec<UniswapV3Hop>,
     },
     /// Aerodrome Slipstream (concentrated liquidity) swap.
     AerodromeCl {
@@ -235,6 +261,8 @@ pub enum TxType {
         /// Maximum amount when swapping `token_out` to `token_in`.
         reverse_max_amount: U256,
     },
+    /// Uniswap V3 position-manager operations.
+    UniswapV3Liquidity(crate::workload::UniswapV3LiquidityPayload),
 }
 
 /// Default maximum gas price cap (1000 gwei).
@@ -269,6 +297,9 @@ pub struct LoadConfig {
     pub block_gas_limit: Option<u64>,
     /// Expected cadence between canonical blocks.
     pub block_time: Duration,
+    /// Optional fixed interval at which to submit `target_gps` worth of gas per elapsed time,
+    /// instead of refilling once per observed block.
+    pub steady_submission_interval: Option<Duration>,
     /// Benchmark-only control directory used to separate setup from measurement.
     pub separate_setup: Option<PathBuf>,
     /// Duration of the load test. `None` means run indefinitely until stopped.
@@ -299,8 +330,6 @@ pub struct LoadConfig {
     pub batch_size: usize,
     /// Maximum gas price cap to prevent overspending during congestion.
     pub max_gas_price: u128,
-    /// Optional builder flashblocks WebSocket used for early inclusion signals.
-    pub flashblocks_ws: Option<Url>,
     /// Optional canonical `newHeads` WebSocket used for lightweight block-boundary pacing.
     pub canonical_heads_ws: Option<Url>,
     /// Fraction of transactions that draw a fresh recipient address instead of cycling through
@@ -318,6 +347,9 @@ pub struct LoadConfig {
     pub validity_priority_lead_multiplier: u128,
     /// Priority-tip divisor for validity-cohort measured transactions.
     pub validity_priority_fee_divisor: u128,
+    /// Payload generated for every priority-lead validity transaction instead of the weighted
+    /// `transactions` mix. `None` keeps the lead cohort on the shared mix.
+    pub validity_priority_lead_payload: Option<TxType>,
 }
 
 impl LoadConfig {
@@ -338,6 +370,7 @@ impl LoadConfig {
             target_gps: None,
             block_gas_limit: None,
             block_time: Duration::from_secs(2),
+            steady_submission_interval: None,
             separate_setup: None,
             duration: Some(Duration::from_secs(30)),
             measurement_blocks: None,
@@ -346,7 +379,6 @@ impl LoadConfig {
             max_concurrent_submit_requests: None,
             batch_size: crate::rpc::MAX_BATCH_RPC_SIZE,
             max_gas_price: DEFAULT_MAX_GAS_PRICE,
-            flashblocks_ws: None,
             canonical_heads_ws: None,
             fresh_recipient_ratio: 0.0,
             validity_ratio: 0.0,
@@ -355,6 +387,7 @@ impl LoadConfig {
             validity_priority_lead_ratio: 0.0,
             validity_priority_lead_multiplier: 1,
             validity_priority_fee_divisor: 1,
+            validity_priority_lead_payload: None,
         }
     }
 
@@ -367,6 +400,49 @@ impl LoadConfig {
 
     /// Validates the configuration, returning an error if invalid.
     pub fn validate(&self) -> Result<()> {
+        let is_native = |tx_type: &TxType| {
+            matches!(tx_type, TxType::Eip8430Transfer | TxType::UniswapV3 { native: true, .. })
+        };
+        if self.validity_ratio > 0.0
+            && self.transactions.iter().any(|tx| tx.weight > 0 && is_native(&tx.tx_type))
+        {
+            return Err(BaselineError::Config(
+                "native EIP-8430 workloads cannot be combined with validity submission".into(),
+            ));
+        }
+        // The lead cohort always submits through the validity path.
+        if self.validity_priority_lead_payload.as_ref().is_some_and(is_native) {
+            return Err(BaselineError::Config(
+                "validity_priority_lead_payload cannot be a native EIP-8430 workload".into(),
+            ));
+        }
+        for tx in self.transactions.iter().filter(|tx| tx.weight > 0) {
+            if let TxType::UniswapV3 { native: true, router, token_in, token_out, .. } = &tx.tx_type
+            {
+                for other in self.transactions.iter().filter(|other| other.weight > 0) {
+                    let (other_router, other_in, other_out) = match &other.tx_type {
+                        TxType::UniswapV3 {
+                            native: false, router, token_in, token_out, ..
+                        }
+                        | TxType::AerodromeCl { router, token_in, token_out, .. } => {
+                            (router, token_in, token_out)
+                        }
+                        _ => continue,
+                    };
+                    // Both directions spend allowance, so either token can overlap.
+                    if router == other_router
+                        && [token_in, token_out]
+                            .iter()
+                            .any(|token| *token == other_in || *token == other_out)
+                    {
+                        return Err(BaselineError::Config(
+                            "native and ordinary swaps cannot share a router/token allowance"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
         if self.account_count == 0 {
             return Err(BaselineError::Config("account_count must be > 0".into()));
         }
@@ -378,6 +454,14 @@ impl LoadConfig {
         }
         if self.block_time.is_zero() {
             return Err(BaselineError::Config("block_time must be > 0".into()));
+        }
+        if self.steady_submission_interval.is_some_and(|interval| interval.is_zero()) {
+            return Err(BaselineError::Config("steady_submission_interval must be > 0".into()));
+        }
+        if self.steady_submission_interval.is_some() && self.target_gps.is_none() {
+            return Err(BaselineError::Config(
+                "steady_submission_interval requires target_gps".into(),
+            ));
         }
         if self.max_in_flight_per_sender == 0 {
             return Err(BaselineError::Config("max_in_flight_per_sender must be > 0".into()));
@@ -422,6 +506,14 @@ impl LoadConfig {
         if self.validity_priority_fee_divisor < 1 {
             return Err(BaselineError::Config("validity_priority_fee_divisor must be >= 1".into()));
         }
+        if self.validity_priority_lead_payload.is_some()
+            && (self.validity_ratio <= 0.0 || self.validity_priority_lead_ratio <= 0.0)
+        {
+            return Err(BaselineError::Config(
+                "validity_priority_lead_payload requires validity_ratio > 0 and validity_priority_lead_ratio > 0"
+                    .into(),
+            ));
+        }
         if self.validity_predicates.len() > base_execution_txpool::DEFAULT_MAX_VALIDITY_PREDICATES {
             return Err(BaselineError::Config(format!(
                 "validity_predicates exceeds the maximum of {}",
@@ -458,9 +550,6 @@ impl LoadConfig {
                 ));
             }
         }
-        if self.flashblocks_ws.as_ref().is_some_and(|url| !matches!(url.scheme(), "ws" | "wss")) {
-            return Err(BaselineError::Config("flashblocks_ws must use ws:// or wss://".into()));
-        }
         if self.canonical_heads_ws.as_ref().is_some_and(|url| !matches!(url.scheme(), "ws" | "wss"))
         {
             return Err(BaselineError::Config(
@@ -470,62 +559,7 @@ impl LoadConfig {
         Ok(())
     }
 
-    /// Sets the transaction submission HTTP JSON-RPC URL.
-    pub fn with_rpc_http_url(mut self, url: Url) -> Self {
-        self.transaction_submission_rpcs = vec![url.clone()];
-        self.query_rpc = url;
-        self
-    }
-
-    /// Sets the chain ID.
-    pub const fn with_chain_id(mut self, chain_id: u64) -> Self {
-        self.chain_id = chain_id;
-        self
-    }
-
-    /// Sets the number of test accounts.
-    pub const fn with_account_count(mut self, count: usize) -> Self {
-        self.account_count = count;
-        self
-    }
-
-    /// Sets the seed for deterministic generation (only used if mnemonic is None).
-    pub const fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = seed;
-        self
-    }
-
-    /// Sets the mnemonic for account derivation.
-    pub fn with_mnemonic(mut self, mnemonic: impl Into<String>) -> Self {
-        self.mnemonic = Some(mnemonic.into());
-        self
-    }
-
-    /// Sets the sender offset (skip first N accounts in derivation).
-    pub const fn with_sender_offset(mut self, offset: usize) -> Self {
-        self.sender_offset = offset;
-        self
-    }
-
-    /// Sets the transaction types with weights.
-    pub fn with_transactions(mut self, transactions: Vec<TxConfig>) -> Self {
-        self.transactions = transactions;
-        self
-    }
-
-    /// Sets an optional gas-per-second ceiling.
-    pub const fn with_target_gps(mut self, gps: Option<u64>) -> Self {
-        self.target_gps = gps;
-        self
-    }
-
-    /// Sets the test duration.
-    pub const fn with_duration(mut self, duration: Duration) -> Self {
-        self.duration = Some(duration);
-        self
-    }
-
-    /// Sets the test to run indefinitely until stopped via the stop flag or Ctrl-C.
+    /// Sets the test to run indefinitely until stopped via the stop token or Ctrl-C.
     pub const fn with_continuous(mut self) -> Self {
         self.duration = None;
         self.measurement_blocks = None;
@@ -602,6 +636,27 @@ mod tests {
         let mut config = LoadConfig::devnet();
         config.measurement_blocks = Some(0);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_lead_payload_without_lead_cohort() {
+        let arb = TxType::RevertArb { contract: Address::repeat_byte(0x11), gas_limit: 1 };
+        let mut config = LoadConfig::devnet();
+        config.validity_priority_lead_payload = Some(arb);
+        assert!(config.validate().is_err(), "no validity senders means no lead cohort");
+
+        config.validity_ratio = 1.0;
+        config.validity_predicates = vec![ValidityPredicateTemplate::BlockNumber {
+            op: ValidityOperator::GreaterThanOrEqual,
+            bound: BlockNumberBound::Absolute(U256::ZERO),
+        }];
+        assert!(config.validate().is_err(), "lead ratio of zero still has no lead cohort");
+
+        config.validity_priority_lead_ratio = 0.5;
+        assert!(config.validate().is_ok());
+
+        config.validity_priority_lead_payload = Some(TxType::Eip8430Transfer);
+        assert!(config.validate().is_err(), "native envelopes cannot carry validity predicates");
     }
 
     #[test]

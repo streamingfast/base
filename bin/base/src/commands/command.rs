@@ -1,15 +1,21 @@
 //! Top-level command dispatch for the unified Base binary.
 
+#[cfg(feature = "batcher")]
 use base_batcher_cli::BatcherArgs;
+#[cfg(feature = "batcher")]
 use base_cli_utils::RuntimeManager;
-use base_execution_cli::{chainspec::BaseChainSpecParser, commands::base_proofs};
-use base_node_core::BaseNode;
+use base_execution_cli::{
+    chainspec::BaseChainSpecParser,
+    commands::{MaintenanceCommand, base_proofs},
+};
 use clap::Subcommand;
-use reth_cli_runner::CliRunner;
 
+#[cfg(feature = "reth-commands")]
+use crate::commands::reth::RethCommand;
 use crate::{
     commands::{
-        bootnode::BootnodeCommand, follow::FollowCommand, reth::RethCommand, rpc::RpcCommand,
+        bootnode::BootnodeCommand, consensus::ConsensusCommand, dev::DevCommand,
+        execution::ExecutionCommand, follow::FollowCommand, rpc::RpcCommand,
         sequencer::SequencerCommand, snapshot::SnapshotCommand, update::UpdateCommand,
     },
     config::ChainResolver,
@@ -19,6 +25,7 @@ use crate::{
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub(crate) enum BaseCommand {
+    #[cfg(feature = "batcher")]
     /// Submit L2 batch data to L1.
     #[command(name = "batcher", hide = true)]
     Batcher(Box<BatcherArgs>),
@@ -34,9 +41,19 @@ pub(crate) enum BaseCommand {
     /// Run integrated execution, builder, and consensus services in sequencer mode.
     #[command(name = "sequencer")]
     Sequencer(Box<SequencerCommand>),
+    /// Run an L1-free development chain on an existing snapshot datadir.
+    #[command(name = "dev")]
+    Dev(Box<DevCommand>),
+    /// Run only the execution layer.
+    #[command(name = "execution")]
+    Execution(Box<ExecutionCommand>),
+    /// Run only the consensus layer.
+    #[command(name = "consensus")]
+    Consensus(Box<ConsensusCommand>),
     /// Update the base binary to the latest release.
     #[command(name = "update")]
     Update(Box<UpdateCommand>),
+    #[cfg(feature = "reth-commands")]
     /// Execution-layer maintenance utilities (use this group's own --chain flag).
     #[command(name = "reth")]
     Reth(Box<RethCommand>),
@@ -55,6 +72,7 @@ impl BaseCommand {
         metrics_enabled: bool,
     ) -> eyre::Result<()> {
         match self {
+            #[cfg(feature = "batcher")]
             Self::Batcher(batcher) => {
                 chain_resolver.reject_for_reth_command("base batcher")?;
                 RuntimeManager::new()
@@ -64,16 +82,20 @@ impl BaseCommand {
             Self::Rpc(rpc) => (*rpc).run(chain_resolver.resolve()?),
             Self::Follow(follow) => (*follow).run(chain_resolver.resolve()?),
             Self::Sequencer(sequencer) => (*sequencer).run(chain_resolver.resolve()?),
+            Self::Dev(dev) => (*dev).run(chain_resolver.resolve()?),
+            Self::Execution(execution) => (*execution).run(chain_resolver.resolve()?),
+            Self::Consensus(consensus) => {
+                (*consensus).run(chain_resolver.resolve()?, metrics_enabled)
+            }
             Self::Update(update) => (*update).run(),
+            #[cfg(feature = "reth-commands")]
             Self::Reth(reth) => {
                 chain_resolver.reject_for_reth_command("base reth")?;
                 reth.command.run()
             }
             Self::Proofs(command) => {
                 chain_resolver.reject_for_reth_command("base proofs")?;
-                let runner = CliRunner::try_default_runtime()?;
-                let runtime = runner.runtime();
-                runner.run_blocking_until_ctrl_c((*command).execute::<BaseNode>(runtime))
+                MaintenanceCommand::BaseProofs(*command).run_with_default_runner()
             }
             Self::Snapshot(snapshot) => {
                 chain_resolver.reject_for_reth_command("base snapshot")?;
@@ -89,7 +111,9 @@ mod tests {
 
     use clap::Parser;
 
-    use crate::{cli::BaseCli, config::ChainResolver};
+    use crate::cli::BaseCli;
+    #[cfg(feature = "reth-commands")]
+    use crate::config::ChainResolver;
 
     #[test]
     fn rejects_legacy_node_rpc_path() {
@@ -115,6 +139,7 @@ mod tests {
         assert!(rendered.contains("snapshot-manifest"));
     }
 
+    #[cfg(feature = "reth-commands")]
     #[test]
     fn accepts_reth_help() {
         let err = BaseCli::try_parse_from(["base", "reth", "--help"]).unwrap_err();
@@ -129,6 +154,19 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 
+    #[cfg(not(feature = "reth-commands"))]
+    #[test]
+    fn omits_reth_when_feature_disabled() {
+        assert!(BaseCli::try_parse_from(["base", "reth", "--help"]).is_err());
+    }
+
+    #[cfg(not(feature = "batcher"))]
+    #[test]
+    fn omits_batcher_when_feature_disabled() {
+        assert!(BaseCli::try_parse_from(["base", "batcher", "--help"]).is_err());
+    }
+
+    #[cfg(feature = "reth-commands")]
     #[test]
     fn rejects_top_level_chain_for_reth_subcommands() {
         let cli =
@@ -217,8 +255,6 @@ mod tests {
             args.extend([
                 "--p2p.sequencer.key",
                 "bcc617ea05150ff60490d3c6058630ba94ae9f12a02a87efd291349ca0e54e0a",
-                "--flashblocks.port",
-                "0",
             ]);
         }
         let cli = BaseCli::parse_from(args);

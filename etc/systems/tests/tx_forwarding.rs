@@ -15,7 +15,7 @@ use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::RpcClient;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use base_common_consensus::{Call, Eip8130Signed, TxEip8130};
+use base_common_consensus::{Call, TxBase, TxBaseSigned};
 use base_common_network::Base;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_txpool::{
@@ -56,6 +56,9 @@ async fn wait_for_pending_transaction(provider: &RootProvider<Base>, tx_hash: B2
 }
 
 /// Builds the bounded block-number expiry required for validity transaction ingress.
+///
+/// `current_block` must be the latest block of the node receiving the submission: ingress measures
+/// the validity window from its own head, which can lag the builder's by a few blocks.
 fn block_expiry_bound(current_block: u64) -> ValidityPredicate {
     ValidityPredicate::BlockNumber {
         op: ValidityOperator::LessThanOrEqual,
@@ -64,7 +67,7 @@ fn block_expiry_bound(current_block: u64) -> ValidityPredicate {
 }
 
 /// Starts a separate mempool and builder pair using the native Denim payload builder with validity
-/// transport enabled on both nodes and Everest active for EIP-8130 transactions.
+/// transport enabled on both nodes and Everest active for Base transactions.
 async fn start_validity_system() -> Result<SystemTestStack> {
     let system = SystemTestStackBuilder::new()
         .with_l1_chain_id(L1_CHAIN_ID)
@@ -75,7 +78,6 @@ async fn start_validity_system() -> Result<SystemTestStack> {
         .with_tx_forwarding(
             TxForwardingConfig::new(vec![]).with_resend_after_ms(2000).with_max_batch_size(100),
         )
-        .with_payload_builder_cutover()
         .build()
         .await?;
 
@@ -116,13 +118,13 @@ fn create_signed_eip1559_tx(
     Ok((sender, raw_tx, tx_hash))
 }
 
-/// Creates a signed, self-paying EIP-8130 transaction and returns its raw bytes and hash.
-fn create_signed_eip8130_tx(
+/// Creates a signed, self-paying Base transaction and returns its raw bytes and hash.
+fn create_signed_base_tx(
     signer: &PrivateKeySigner,
     chain_id: u64,
     nonce_sequence: u64,
 ) -> Result<(Bytes, B256)> {
-    let tx = TxEip8130 {
+    let tx = TxBase {
         chain_id,
         sender: None,
         nonce_key: U256::ZERO,
@@ -142,7 +144,7 @@ fn create_signed_eip8130_tx(
         payer: None,
     };
     let signature = signer.sign_hash_sync(&tx.sender_signature_hash())?;
-    let signed = Eip8130Signed::new(tx, signature.as_bytes().to_vec().into(), Bytes::new());
+    let signed = TxBaseSigned::new(tx, signature.as_bytes().to_vec().into(), Bytes::new());
     let tx_hash = *signed.hash();
     Ok((signed.encoded_2718().into(), tx_hash))
 }
@@ -158,7 +160,6 @@ async fn signed_validity_forwarding_is_included_by_an_enforcing_builder() -> Res
         .with_base_everest_activation_block(EVEREST_ACTIVATION_BLOCK)
         .with_tx_forwarding(TxForwardingConfig::new(vec![]).with_resend_after_ms(2000))
         .with_validity_signature_mode(ValiditySignatureMode::Required)
-        .with_payload_builder_cutover()
         .build()
         .await?;
     let builder = system.l2_builder_provider()?;
@@ -315,10 +316,6 @@ async fn test_tx_forwarding_pipeline_system() -> Result<()> {
     // The client will forward transactions to the builder's RPC endpoint
     let forwarding =
         TxForwardingConfig::new(vec![]).with_resend_after_ms(2000).with_max_batch_size(100);
-    assert!(
-        !forwarding.inline_simulation,
-        "inline simulation must stay off so this path still inserts then forwards"
-    );
 
     let system = SystemTestStackBuilder::new()
         .with_l1_chain_id(L1_CHAIN_ID)
@@ -424,7 +421,7 @@ async fn test_matching_validity_predicates_are_forwarded_and_included() -> Resul
     let recipient_balance_before = builder_provider.get_balance(recipient).await?;
     let (_, raw_tx, expected_tx_hash) =
         create_signed_eip1559_tx(&signer, L2_CHAIN_ID, nonce, recipient)?;
-    let current_block = builder_provider.get_block_number().await?;
+    let current_block = client_provider.get_block_number().await?;
     let validity = vec![
         ValidityPredicate::Balance {
             address: sender,
@@ -532,10 +529,10 @@ async fn test_validity_transaction_submitted_directly_to_builder_is_included() -
     Ok(())
 }
 
-/// Verifies an Everest EIP-8130 transaction can carry validity predicates through forwarding and be
+/// Verifies an Everest Base transaction can carry validity predicates through forwarding and be
 /// included by the native Denim payload builder.
 #[tokio::test]
-async fn test_eip8130_validity_transaction_is_included_by_native_builder() -> Result<()> {
+async fn test_base_tx_validity_transaction_is_included_by_native_builder() -> Result<()> {
     let system = start_validity_system().await?;
     let builder_provider = system.l2_builder_provider()?;
     let client_provider = system.l2_client_provider()?;
@@ -544,8 +541,7 @@ async fn test_eip8130_validity_transaction_is_included_by_native_builder() -> Re
     client_provider.wait_for_balance(sender, Duration::from_secs(15)).await?;
 
     let nonce_sequence = client_provider.get_transaction_count(sender).await?;
-    let (raw_tx, expected_tx_hash) =
-        create_signed_eip8130_tx(&signer, L2_CHAIN_ID, nonce_sequence)?;
+    let (raw_tx, expected_tx_hash) = create_signed_base_tx(&signer, L2_CHAIN_ID, nonce_sequence)?;
     let current_block = client_provider.get_block_number().await?;
     let rpc_client = RpcClient::builder().http(system.l2_client_rpc_url()?);
     let tx_hash: B256 = rpc_client
@@ -734,7 +730,7 @@ async fn test_validity_block_predicates_defer_and_expire_transactions() -> Resul
     client_provider.wait_for_balance(expiring_signer.address(), Duration::from_secs(15)).await?;
     client_provider.wait_for_balance(storage_signer.address(), Duration::from_secs(15)).await?;
 
-    let current_block = builder_provider.get_block_number().await?;
+    let current_block = client_provider.get_block_number().await?;
     // Native Denim blocks advance every 200 ms, so leave enough time to submit and observe all
     // three transactions before the future predicate becomes true.
     let target_block = current_block + 50;

@@ -113,9 +113,22 @@ every range read the whole window. The DataPilot table entry for v2 uses:
 
 with a small `NUM_SLICES` (DataPilot recommends 2-16 for incremental loads).
 
+Before fetching, the range split runs `MIN(event_seq)`, `MAX(event_seq)`, and
+`COUNT(*)` over the whole incremental window. The BRIN index on `ingested_at`
+only narrows which blocks to read, so that query reads every row of the window
+from the heap. Migration 008 adds a btree index on `(ingested_at, event_seq)`
+that answers it with an index-only scan. Because `sqlx` runs migrations in a
+transaction, 008 builds that index only on day partitions that are still empty,
+and later partitions get it when they attach. Populated partitions stay without
+it until retention drops them, so extraction windows that reach back into
+them still read their heap. 008 takes a `SHARE` lock on the parent tables, which
+queues inserts until it commits, and gives up after a 5 s `lock_timeout`; rerun
+`migrate up` if it times out. The API does not depend on 008, so it can roll
+out before or after the migration.
+
 Classes: hot (high-volume proxy and builder-decision events), warm (ingress,
-simulation success, txpool-forward), and cold (failures, drops, inclusion,
-flashblocks). An event's class comes from its `event_type` at ingest and is
+simulation success, txpool-forward), and cold (failures, drops, and inclusion).
+An event's class comes from its `event_type` at ingest and is
 stored in `retention_class`.
 
 ### Partition maintenance
@@ -178,6 +191,13 @@ pass logs a warning and summarizes nothing.
 Watch `transaction_event_brin_ranges_summarized`,
 `transaction_event_brin_summary_lock_timeouts`, and
 `transaction_event_brin_summary_failures`.
+
+Migration 006 sets `effective_io_concurrency = 32` on the audit database so
+bitmap heap scans prefetch heap pages instead of reading one page per storage
+round trip. It applies to sessions that connect afterwards, and is skipped with
+a notice where the migration role does not own the database. Check it with
+`SELECT setconfig FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM
+pg_database WHERE datname = current_database())`.
 
 ### Ingest admission
 

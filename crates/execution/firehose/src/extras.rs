@@ -18,22 +18,17 @@
 
 use alloy_evm::Evm as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
-use base_common_consensus::{
-    AccountChange, AccountChangeChannel, ChangeType, Eip8130Constants, Predeploys,
-};
+use base_common_consensus::{AccountChange, Predeploys, TxBaseConstants};
 use base_common_evm::{
     BaseContext, BaseEvm, BaseSpecId, BaseTransaction, BaseTxTr, BaseUpgrade,
-    DEPOSIT_TRANSACTION_TYPE, Eip8130PhaseStatuses,
+    DEPOSIT_TRANSACTION_TYPE, TxBaseCommittedPhases,
 };
 use firehose_tracer::{
     firehose_debug,
     pb::sf::ethereum::r#type::v2::{
-        AccountAbstractionAccountChange, AccountAbstractionAccountCreate,
-        AccountAbstractionCallInput, AccountAbstractionCallPhase, AccountAbstractionConfigChange,
-        AccountAbstractionInitialActor, AccountAbstractionKeystoreChange,
+        AccountAbstractionAccountChange, AccountAbstractionCallInput, AccountAbstractionCallPhase,
         AccountAbstractionTrxInput, AccountAbstractionTrxOutput,
-        account_abstraction_account_change, account_abstraction_config_change,
-        account_abstraction_keystore_change, balance_change::Reason,
+        account_abstraction_account_change, balance_change::Reason,
     },
     types::{TxEvent, TxType},
     utils::u256_to_protobuf,
@@ -67,14 +62,12 @@ where
             gas_used,
             base_fee
         );
-        // An EIP-8130 transaction credits its fee recipients on the journal inside its root call
-        // (see `OpPreTxAdjust`), so only its committed phase count is left to record. The
-        // receipt builder has not consumed the phase statuses yet: it runs at commit. Phases stop
-        // at the first revert, so the committed ones are the leading `0x01` statuses.
-        if evm.ctx().tx().is_eip8130() {
-            let committed_phases =
-                Eip8130PhaseStatuses::peek().iter().take_while(|status| **status == 0x01).count()
-                    as u64;
+        // A Base transaction (EIP-8130) credits its fee recipients on the journal inside its root
+        // call (see `OpPreTxAdjust`), so only its committed phase count is left to record. The
+        // block executor has already taken it from the handoff slot, which still holds it until
+        // the next transaction starts.
+        if evm.ctx().tx().is_base_tx() {
+            let committed_phases = TxBaseCommittedPhases::last();
             let (_, inspector, _) = evm.components_mut();
             inspector.tracer_mut().set_account_abstraction_trx_output(
                 AccountAbstractionTrxOutput { committed_phases },
@@ -123,8 +116,7 @@ where
             l1.clear_tx_l1_cost();
             (l1_cost, operator_fee_cost)
         };
-        let base_fee_amount =
-            U256::from(base_fee as u128).saturating_mul(U256::from(gas_used));
+        let base_fee_amount = U256::from(base_fee as u128).saturating_mul(U256::from(gas_used));
 
         firehose_debug!(
             "OpPostTxExtras: l1_cost={}, base_fee_amount={}, operator_fee_cost={}",
@@ -163,9 +155,7 @@ where
                 new,
                 amount
             );
-            inspector
-                .tracer_mut()
-                .on_balance_change(vault, old, new, Reason::RewardTransactionFee);
+            inspector.tracer_mut().on_balance_change(vault, old, new, Reason::RewardTransactionFee);
         }
     }
 }
@@ -247,7 +237,7 @@ impl OpPreTxAdjust {
     {
         // Every type 0x79 transaction environment is built from its envelope, so this cannot
         // fail. The tracer has no transaction context yet, so the message carries it.
-        let Some(parts) = tx_env.eip8130_parts() else {
+        let Some(parts) = tx_env.base_tx_parts() else {
             panic!(
                 "Firehose cannot trace transaction {} (index {}) at block #{}: an EIP-8130 \
                  transaction reached the EVM without its envelope",
@@ -292,7 +282,7 @@ impl OpPreTxAdjust {
         let k1_signature = if tx.sender.is_none() {
             Some(sender_auth.as_ref())
         } else {
-            sender_auth.strip_prefix(Eip8130Constants::K1_AUTHENTICATOR.as_slice())
+            sender_auth.strip_prefix(TxBaseConstants::K1_AUTHENTICATOR.as_slice())
         }
         .filter(|signature| signature.len() == 65);
         if let Some(signature) = k1_signature {
@@ -320,7 +310,7 @@ impl OpPreTxAdjust {
         let (_, inspector, _) = evm.components_mut();
         inspector.set_root_journal_reasons(RootJournalReasons {
             decreases: vec![(payer, Reason::GasBuy)],
-            // In the order `Eip8130Executor::settle_fees` credits them: an account listed twice,
+            // In the order `TxBaseExecutor::settle_fees` credits them: an account listed twice,
             // such as a payer that is also the beneficiary, takes its reasons in this order.
             increases: vec![
                 (payer, Reason::GasRefund),
@@ -344,62 +334,7 @@ impl OpPreTxAdjust {
                     },
                 )
             }
-            AccountChange::Create(entry) => account_abstraction_account_change::Change::Create(
-                AccountAbstractionAccountCreate {
-                    user_salt: entry.user_salt.to_vec(),
-                    code: entry.code.to_vec(),
-                    initial_actors: entry
-                        .initial_actors
-                        .iter()
-                        .map(|actor| AccountAbstractionInitialActor {
-                            actor_id: actor.actor_id.to_vec(),
-                            authenticator: actor.authenticator.to_vec(),
-                            scope: actor.scope.into(),
-                            policy_data: actor.policy_data.to_vec(),
-                        })
-                        .collect(),
-                },
-            ),
-            AccountChange::ConfigChange(batch) => {
-                account_abstraction_account_change::Change::ConfigChange(
-                    AccountAbstractionConfigChange {
-                        channel: match batch.channel {
-                            AccountChangeChannel::Local => {
-                                account_abstraction_config_change::Channel::Local
-                            }
-                            AccountChangeChannel::Multichain => {
-                                account_abstraction_config_change::Channel::Multichain
-                            }
-                        } as i32,
-                        sequence: batch.sequence,
-                        changes: batch
-                            .changes
-                            .iter()
-                            .map(|change| AccountAbstractionKeystoreChange {
-                                r#type: Self::keystore_change_type(change.change_type) as i32,
-                                payload: change.payload.to_vec(),
-                            })
-                            .collect(),
-                        auth: batch.signature.to_vec(),
-                    },
-                )
-            }
         };
         AccountAbstractionAccountChange { change: Some(change) }
-    }
-
-    /// Maps a Keystore change type to the block model.
-    pub const fn keystore_change_type(
-        change_type: ChangeType,
-    ) -> account_abstraction_keystore_change::Type {
-        match change_type {
-            ChangeType::AuthorizeActor => account_abstraction_keystore_change::Type::AuthorizeActor,
-            ChangeType::RevokeActor => account_abstraction_keystore_change::Type::RevokeActor,
-            ChangeType::IncrementLocalEpoch => {
-                account_abstraction_keystore_change::Type::IncrementLocalEpoch
-            }
-            ChangeType::Lock => account_abstraction_keystore_change::Type::Lock,
-            ChangeType::Unlock => account_abstraction_keystore_change::Type::Unlock,
-        }
     }
 }

@@ -15,7 +15,7 @@
 //! the next cycle. Accepting the canonical gossip requires the shadow's
 //! `unsafe_block_signer` to match the active sequencer's address.
 
-use std::{num::NonZeroU64, time::Duration};
+use std::num::NonZeroU64;
 
 use alloy_genesis::ChainConfig;
 use alloy_primitives::{Address, B256};
@@ -86,6 +86,7 @@ impl ShadowSequencer {
             .wrap_err("Failed to parse shadow builder L2 chain spec")?;
         let builder = InProcessBuilder::start(InProcessBuilderConfig {
             runtime: InProcessNodeRuntime::SystemTest,
+            engine_sharing: Default::default(),
             chain_spec,
             datadir: None,
             jwt_secret: config.jwt_secret,
@@ -93,12 +94,9 @@ impl ShadowSequencer {
             ws_port: None,
             auth_port: None,
             p2p_port: None,
-            flashblocks_port: None,
             metrics_port: None,
-            payload_builder_cutover: false,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
-            block_time: Duration::from_secs(config.rollup_config.block_time),
             persistence_threshold: None,
             persistence_backpressure_threshold: None,
             txpool_max_transactions: None,

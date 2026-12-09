@@ -4,7 +4,7 @@
 //! signer cleanup after the driver has resolved discovered prover instances.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,13 +20,13 @@ use base_proof_contracts::{
 use base_tx_manager::{TxCandidate, TxManager, TxManagerError};
 use tokio::{
     sync::{Mutex as AsyncMutex, Semaphore},
-    task::{self, JoinError, JoinSet},
+    task,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
 
 use crate::{
-    AttestationPlanner, CertKind, CertPlan, DiscoveryResolution, P384Hints, PINNED_ROOT_CERT_HASH,
+    AttestationPlanner, CertKind, CertPlan, P384Hints, PINNED_ROOT_CERT_HASH, ProtectedSigners,
     RegistrarError, RegistrarMetrics, RegistrationHints, RegistrationPlan, Result, crl,
 };
 
@@ -40,6 +40,9 @@ pub const DEFAULT_TX_RETRY_DELAY_SECS: u64 = 5;
 const ATTESTATION_NONCE_DOMAIN: &[u8] = b"base-proof-tee-registrar:attestation-nonce:v1";
 const CRL_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TX_RETRY_BACKOFF_DELAY: Duration = Duration::from_secs(60);
+/// Inline retries for transient `isRevoked` read failures; exhausting them fails the attempt closed.
+const MAX_IS_REVOKED_RETRIES: u32 = 3;
+const IS_REVOKED_RETRY_DELAY: Duration = Duration::from_millis(250);
 const DEBUG_MODE_PCR0_HASH: B256 =
     b256!("0xc980e59163ce244bb4bb6211f48c7b46f88a4f40943e84eb99bdc41e129bd293");
 
@@ -56,7 +59,7 @@ pub struct SignerManagerConfig {
     pub tx_retry_delay: Duration,
     /// Maximum attestation age accepted before onchain submission.
     pub max_attestation_age: Duration,
-    /// Whether AWS CRL checks and issuer/serial revocation transactions are enabled.
+    /// Enables fail-closed AWS CRL checks and issuer/serial revocation transactions.
     pub crl_checks_enabled: bool,
 }
 
@@ -92,21 +95,6 @@ impl CacheTxAttempt {
             Self::Retry(_) => RegistrarMetrics::TX_OUTCOME_RETRY,
         }
     }
-}
-
-/// State for a registration task currently in flight.
-///
-/// One entry per signer address. The pending map is keyed by [`Address`] so
-/// each signer has at most one active registration task.
-#[derive(Debug)]
-pub struct PendingRegistration {
-    /// Originating instance ID, used to preserve tasks when the source
-    /// instance is unresolved and to attribute log lines.
-    pub instance_id: String,
-    /// `JoinSet` task id for this registration task.
-    pub task_id: task::Id,
-    /// Cooperative cancel handle for this single task.
-    pub cancel: CancellationToken,
 }
 
 /// Coordinates signer registration and orphan signer deregistration.
@@ -226,8 +214,7 @@ impl<R, C, T> SignerManager<R, C, T> {
                 "registration plan does not use the pinned Nitro root certificate".into(),
             ));
         }
-        if plan.certs.is_empty() || plan.certs.last().is_none_or(|cert| cert.kind != CertKind::Leaf)
-        {
+        if plan.certs.last().is_none_or(|cert| cert.kind != CertKind::Leaf) {
             return Err(RegistrarError::InvalidAttestationProof(
                 "certificate plan must end in one leaf certificate".into(),
             ));
@@ -279,100 +266,6 @@ impl<R, C, T> SignerManager<R, C, T> {
             });
         }
         Ok(())
-    }
-}
-
-/// Driver-owned set of in-flight registration tasks.
-#[derive(Debug, Default)]
-pub struct ProofTaskSet {
-    tasks: JoinSet<(Address, Result<()>)>,
-    /// Pending registration tasks keyed by signer address.
-    pub pending: HashMap<Address, PendingRegistration>,
-}
-
-impl ProofTaskSet {
-    /// Drains every task that has already finished from `tasks`.
-    pub fn reap_finished_tasks(&mut self) {
-        while let Some(joined) = self.tasks.try_join_next_with_id() {
-            self.apply_join_outcome(joined);
-        }
-    }
-
-    /// Consumes one `JoinSet` outcome and updates `pending` plus metrics.
-    fn apply_join_outcome(
-        &mut self,
-        joined: std::result::Result<(task::Id, (Address, Result<()>)), JoinError>,
-    ) {
-        RegistrarMetrics::proof_tasks_completed().increment(1);
-        match joined {
-            Ok((id, (signer, result))) => {
-                let removed = self.pending.remove(&signer);
-                let was_cancelled =
-                    removed.as_ref().is_some_and(|entry| entry.cancel.is_cancelled());
-                let instance_id =
-                    removed.as_ref().map_or("missing", |entry| entry.instance_id.as_str());
-                match result {
-                    Ok(()) => {
-                        RegistrarMetrics::record_proof_task_completed(if was_cancelled {
-                            RegistrarMetrics::PROOF_TASK_OUTCOME_CANCELLED
-                        } else {
-                            RegistrarMetrics::PROOF_TASK_OUTCOME_SUCCEEDED
-                        });
-                        debug!(
-                            task_id = ?id,
-                            signer = %signer,
-                            instance = %instance_id,
-                            pending_entry_found = removed.is_some(),
-                            "registration task completed"
-                        );
-                    }
-                    Err(e) => {
-                        RegistrarMetrics::record_proof_task_completed(
-                            RegistrarMetrics::PROOF_TASK_OUTCOME_FAILED,
-                        );
-                        warn!(
-                            task_id = ?id,
-                            error = %e,
-                            signer = %signer,
-                            instance = %instance_id,
-                            pending_entry_found = removed.is_some(),
-                            "registration task failed"
-                        );
-                        RegistrarMetrics::processing_errors_total().increment(1);
-                    }
-                }
-            }
-            Err(join_err) => {
-                RegistrarMetrics::record_proof_task_completed(
-                    RegistrarMetrics::PROOF_TASK_OUTCOME_JOIN_ERROR,
-                );
-                let id = join_err.id();
-                let removed = self.pending.extract_if(|_, pending| pending.task_id == id).next();
-                warn!(
-                    task_id = ?id,
-                    error = %join_err,
-                    signer = ?removed.as_ref().map(|(signer, _)| *signer),
-                    instance = ?removed.as_ref().map(|(_, task)| task.instance_id.as_str()),
-                    pending_entry_found = removed.is_some(),
-                    "registration task join error"
-                );
-                RegistrarMetrics::processing_errors_total().increment(1);
-            }
-        }
-    }
-
-    /// Cancels every pending task cooperatively and awaits natural completion.
-    pub async fn drain_proof_tasks(&mut self) {
-        for task in self.pending.values_mut() {
-            if !task.cancel.is_cancelled() {
-                RegistrarMetrics::proof_tasks_cancelled().increment(1);
-                task.cancel.cancel();
-            }
-        }
-        while let Some(joined) = self.tasks.join_next_with_id().await {
-            self.apply_join_outcome(joined);
-        }
-        RegistrarMetrics::proof_tasks_pending().set(0.0);
     }
 }
 
@@ -470,6 +363,10 @@ where
             return Ok(());
         }
 
+        if !self.authenticate_plan(&plan, signer_cancel).await? {
+            return Ok(());
+        }
+
         let hints = match prepared_hints {
             Some(hints) => hints,
             None => {
@@ -551,6 +448,33 @@ where
         self.submit_registration(instance_id, signer_address, &plan, &hints, signer_cancel).await
     }
 
+    async fn authenticate_plan(
+        &self,
+        plan: &RegistrationPlan,
+        signer_cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let Some(permit) = signer_cancel
+            .run_until_cancelled(Arc::clone(&self.hint_semaphore).acquire_owned())
+            .await
+        else {
+            return Ok(false);
+        };
+        let permit = permit.map_err(|_| {
+            RegistrarError::Service("authentication semaphore closed unexpectedly".into())
+        })?;
+        let plan = plan.clone();
+        let task = task::spawn_blocking(move || {
+            let _permit = permit;
+            AttestationPlanner::authenticate_registration_plan(&plan)
+        });
+        let Some(result) = signer_cancel.run_until_cancelled(task).await else {
+            return Ok(false);
+        };
+        result
+            .map_err(|e| RegistrarError::Service(format!("authentication task failed: {e}")))??;
+        Ok(true)
+    }
+
     async fn check_revocations(
         &self,
         plan: &RegistrationPlan,
@@ -560,19 +484,54 @@ where
             .chain(plan.certs.iter().map(|cert| (cert.label.as_str(), cert.revocation_id)));
         for (label, cert_id) in checks {
             RegistrarMetrics::onchain_revocation_checks_total().increment(1);
-            let Some(revoked) = signer_cancel
-                .run_until_cancelled(self.cert_manager.is_revoked(cert_id))
-                .await
-                .transpose()?
-            else {
+            let Some(revoked) = self.is_revoked_with_retry(cert_id, signer_cancel).await? else {
                 return Ok(false);
             };
             if revoked {
                 RegistrarMetrics::onchain_revocations_detected().increment(1);
+                if !self.authenticate_plan(plan, signer_cancel).await? {
+                    return Ok(false);
+                }
+                self.deregister_revoked_signer(plan.signer, signer_cancel).await;
                 return Err(RegistrarError::RevokedCertificate { label: label.into(), cert_id });
             }
         }
         Ok(true)
+    }
+
+    /// Reads `isRevoked`, retrying transient transport failures; `None` means cancelled.
+    async fn is_revoked_with_retry(
+        &self,
+        cert_id: B256,
+        signer_cancel: &CancellationToken,
+    ) -> Result<Option<bool>> {
+        let mut retry = 0;
+        loop {
+            let Some(result) =
+                signer_cancel.run_until_cancelled(self.cert_manager.is_revoked(cert_id)).await
+            else {
+                return Ok(None);
+            };
+            match result {
+                Err(error) if error.is_transient() && retry < MAX_IS_REVOKED_RETRIES => {
+                    let delay = IS_REVOKED_RETRY_DELAY.saturating_mul(1 << retry);
+                    retry += 1;
+                    warn!(
+                        error = %error,
+                        cert_id = %cert_id,
+                        retry,
+                        max_retries = MAX_IS_REVOKED_RETRIES,
+                        delay = ?delay,
+                        "transient isRevoked failure, retrying"
+                    );
+                    if signer_cancel.run_until_cancelled(tokio::time::sleep(delay)).await.is_none()
+                    {
+                        return Ok(None);
+                    }
+                }
+                result => return Ok(Some(result?)),
+            }
+        }
     }
 
     async fn validate_root_cache(
@@ -605,19 +564,36 @@ where
         let Some(http_client) = &self.crl_http_client else {
             return Ok(true);
         };
-        let cert_infos = crl::CertCrlInfo::from_cert_plans(&plan.certs)?;
         RegistrarMetrics::crl_checks_total().increment(1);
-        let Some(revoked) = signer_cancel
+        let cert_infos = crl::CertCrlInfo::from_cert_plans(&plan.certs).inspect_err(|_| {
+            RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_INDETERMINATE)
+                .increment(1);
+        })?;
+        let Some(mut result) = signer_cancel
             .run_until_cancelled(crl::check_chain_against_crls(&cert_infos, http_client))
             .await
         else {
             return Ok(false);
         };
-        if revoked.is_empty() {
+        if !result.errors.is_empty() {
+            RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_INDETERMINATE)
+                .increment(1);
+        }
+        if result.is_clean() {
+            RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_CLEAN)
+                .increment(1);
             return Ok(true);
         }
-        RegistrarMetrics::crl_revocations_detected().increment(revoked.len() as u64);
-        for cert in &revoked {
+        if result.revoked.is_empty() {
+            return Err(result.errors.remove(0).into());
+        }
+        RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_REVOKED)
+            .increment(1);
+        RegistrarMetrics::crl_revocations_detected().increment(result.revoked.len() as u64);
+        if !self.authenticate_plan(plan, signer_cancel).await? {
+            return Ok(false);
+        }
+        for cert in &result.revoked {
             if let Err(e) = self
                 .submit_revocation(cert.revocation_id, plan.signer, plan.timestamp, signer_cancel)
                 .await
@@ -630,11 +606,89 @@ where
                 RegistrarMetrics::revoke_cert_tx_failures().increment(1);
             }
         }
-        let first = revoked[0];
+        self.deregister_revoked_signer(plan.signer, signer_cancel).await;
+        let first = result.revoked[0];
         Err(RegistrarError::RevokedCertificate {
             label: format!("CA certificate {}", first.index),
             cert_id: first.revocation_id,
         })
+    }
+
+    /// Attempts deregistration after the caller confirms revocation, recording failures.
+    pub async fn deregister_revoked_signer(&self, signer: Address, cancel: &CancellationToken) {
+        if let Err(error) = self.submit_deregistration(signer, cancel).await {
+            warn!(%error, %signer, "failed to deregister revoked signer");
+            RegistrarMetrics::processing_errors_total().increment(1);
+        }
+    }
+
+    /// Deregisters a registered signer with bounded retries and cooperative cancellation.
+    pub async fn submit_deregistration(
+        &self,
+        signer: Address,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let Some(registered) = cancel
+            .run_until_cancelled(self.registry.is_registered_signer(signer))
+            .await
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        if !registered {
+            return Ok(());
+        }
+        let candidate = TxCandidate {
+            tx_data: Bytes::from(ITEEProverRegistry::deregisterSignerCall { signer }.abi_encode()),
+            to: Some(self.registry_address),
+            ..Default::default()
+        };
+        for retry in 0..=self.max_tx_retries {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            // Once sent, let TxManager finish tracking the transaction even if the signer task is cancelled.
+            let result = self.tx_manager.send(candidate.clone()).await;
+            if let Ok(receipt) = &result
+                && receipt.inner.status()
+            {
+                info!(%signer, tx_hash = %receipt.transaction_hash, "revoked signer deregistered");
+                RegistrarMetrics::deregistrations_total().increment(1);
+                return Ok(());
+            }
+            let observed =
+                cancel.run_until_cancelled(self.registry.is_registered_signer(signer)).await;
+            match observed {
+                None => return Ok(()),
+                Some(Ok(false)) => {
+                    RegistrarMetrics::deregistrations_total().increment(1);
+                    return Ok(());
+                }
+                Some(Err(error)) => {
+                    warn!(%error, %signer, "failed to query signer after deregistration")
+                }
+                Some(Ok(true)) => {}
+            }
+            match result {
+                Ok(receipt) => {
+                    return Err(RegistrarError::ReceiptReverted {
+                        tx_hash: receipt.transaction_hash,
+                    });
+                }
+                Err(error) => {
+                    if !error.is_retryable() || retry == self.max_tx_retries {
+                        return Err(error.into());
+                    }
+                    if !self
+                        .sleep_before_retry(retry + 1, signer, "deregistration", &error, cancel)
+                        .await
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        unreachable!("bounded deregistration retry loop must return")
     }
 
     async fn submit_revocation(
@@ -1094,7 +1148,7 @@ where
     /// Queries onchain signers and deregisters orphans.
     pub async fn run_orphan_dereg(
         &self,
-        protected_signers: &HashSet<Address>,
+        protected_signers: &ProtectedSigners,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let Some(registered_signers) =
@@ -1139,70 +1193,13 @@ where
     }
 }
 
-impl<R, C, T> SignerManager<R, C, T>
-where
-    R: TEEProverRegistryClient + 'static,
-    C: CertManagerClient + 'static,
-    T: TxManager + 'static,
-{
-    /// Reconciles in-flight registration tasks against fetched prover signers.
-    pub fn reconcile_proof_tasks(
-        self: &Arc<Self>,
-        resolution: &DiscoveryResolution,
-        proof_tasks: &mut ProofTaskSet,
-        cancel: &CancellationToken,
-    ) {
-        if cancel.is_cancelled() {
-            return;
-        }
-        for (signer, task) in &mut proof_tasks.pending {
-            if task.cancel.is_cancelled()
-                || resolution.registerable.iter().any(|entry| entry.signer == *signer)
-                || resolution.unresolved_instance_ids.contains(&task.instance_id)
-            {
-                continue;
-            }
-            info!(
-                signer = %signer,
-                instance = %task.instance_id,
-                "cancelling registration task: signer no longer registerable"
-            );
-            task.cancel.cancel();
-            RegistrarMetrics::proof_tasks_cancelled().increment(1);
-        }
-        for entry in &resolution.registerable {
-            if proof_tasks.pending.contains_key(&entry.signer) {
-                continue;
-            }
-            let signer_cancel = cancel.child_token();
-            let manager = Arc::clone(self);
-            let instance_id = entry.instance.instance_id.clone();
-            let task_instance_id = instance_id.clone();
-            let attestation = entry.attestation.clone();
-            let task_cancel = signer_cancel.clone();
-            let signer = entry.signer;
-            let handle = proof_tasks.tasks.spawn(async move {
-                let result = manager
-                    .register_signer(&task_instance_id, signer, &attestation, &task_cancel)
-                    .await;
-                (signer, result)
-            });
-            proof_tasks.pending.insert(
-                signer,
-                PendingRegistration { instance_id, task_id: handle.id(), cancel: signer_cancel },
-            );
-            RegistrarMetrics::proof_tasks_spawned().increment(1);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! These hand-rolled mocks share one ordered state across contract reads and transaction
     //! writes, which `mockall` cannot express while transactions race through per-certificate locks.
 
     use std::{
-        collections::VecDeque,
+        collections::{HashSet, VecDeque},
         sync::{
             OnceLock,
             atomic::{AtomicBool, Ordering},
@@ -1210,9 +1207,11 @@ mod tests {
     };
 
     use alloy_primitives::Address;
+    use alloy_transport::TransportErrorKind;
     use async_trait::async_trait;
     use base_proof_contracts::{ContractError, ICertManager, VerifiedCert};
     use base_tx_manager::{SendHandle, TxManagerError};
+    use ciborium::value::Value;
     #[cfg(feature = "metrics")]
     use metrics_util::{
         MetricKind,
@@ -1221,10 +1220,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        DEFAULT_MAX_CONCURRENCY, RegisterableSigner,
+        DEFAULT_MAX_CONCURRENCY,
         test_utils::{
-            EP1, EP2, HARDHAT_KEY_0, HARDHAT_KEY_1, TEST_REGISTRY_ADDRESS, healthy_prover_instance,
-            signer_from_private_key, stub_receipt_with_status,
+            CrlTestServer, EP1, HARDHAT_KEY_0, HARDHAT_KEY_1, TEST_REGISTRY_ADDRESS,
+            healthy_prover_instance, public_key_from_private, signer_from_private_key,
+            stub_receipt_with_status,
         },
     };
 
@@ -1262,6 +1262,7 @@ mod tests {
         outcomes: VecDeque<MockTxOutcome>,
         final_signer: Option<Address>,
         cert_reads: usize,
+        transient_is_revoked_failures: usize,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -1372,6 +1373,13 @@ mod tests {
             self.is_registered_signer(signer).await
         }
 
+        async fn signer_image_hash(
+            &self,
+            _signer: Address,
+        ) -> std::result::Result<B256, ContractError> {
+            unreachable!("registrar does not read signer image hashes")
+        }
+
         async fn is_registered_signer(
             &self,
             signer: Address,
@@ -1464,6 +1472,13 @@ mod tests {
         async fn is_revoked(&self, cert_id: B256) -> std::result::Result<bool, ContractError> {
             let mut state = self.chain.0.lock().unwrap();
             state.cert_reads += 1;
+            if state.transient_is_revoked_failures > 0 {
+                state.transient_is_revoked_failures -= 1;
+                return Err(ContractError::provider(
+                    "isRevoked failed",
+                    TransportErrorKind::http_error(502, "Bad Gateway".into()),
+                ));
+            }
             Ok(state.revoked.contains(&cert_id))
         }
 
@@ -1625,16 +1640,403 @@ mod tests {
         (Arc::new(manager), chain)
     }
 
-    async fn register_prepared(manager: &TestManager, plan: RegistrationPlan) -> Result<()> {
-        manager
-            .register_plan(
-                TEST_INSTANCE,
-                plan.signer,
-                plan,
-                Some(synthetic_hints()),
-                &CancellationToken::new(),
-            )
-            .await
+    async fn cache_and_register(manager: &TestManager, plan: RegistrationPlan) -> Result<()> {
+        let cancel = CancellationToken::new();
+        let hints = synthetic_hints();
+        for (cert, hint) in plan.certs.iter().zip(&hints.cert_signature_hints) {
+            if !manager.ensure_cert_cached(cert, hint, plan.signer, plan.timestamp, &cancel).await?
+            {
+                return Ok(());
+            }
+        }
+        manager.submit_registration(TEST_INSTANCE, plan.signer, &plan, &hints, &cancel).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_deregistration_retries_and_observes_ambiguous_success() {
+        for (outcome, expected_sends) in [
+            (MockTxOutcome::Error(TxManagerError::Rpc("temporary".into())), 2),
+            (MockTxOutcome::ApplyThenError(TxManagerError::Rpc("receipt timeout".into())), 1),
+            (MockTxOutcome::ApplyThenRevert, 1),
+        ] {
+            let plan = signed_fixture_plan();
+            let (manager, chain) = manager_with_plan(&plan);
+            {
+                let mut state = chain.0.lock().unwrap();
+                state.registered.insert(plan.signer);
+                state.revoked.insert(plan.certs[0].revocation_id);
+            }
+            chain.set_outcomes([outcome]);
+            let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
+            assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
+            assert!(!chain.0.lock().unwrap().registered.contains(&plan.signer));
+            assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), expected_sends);
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_crls_allow_authenticated_chain_for_new_and_registered_signers() {
+        let server = CrlTestServer::new(vec![CrlTestServer::ok(&CrlTestServer::der(None)); 2]);
+        let plan = signed_fixture_plan();
+        let (manager, chain) = manager_with_crl(&plan, &server);
+        AttestationPlanner::authenticate_registration_plan(&plan).unwrap();
+        assert!(manager.check_crls(&plan, &CancellationToken::new()).await.unwrap());
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+        assert!(manager.check_crls(&plan, &CancellationToken::new()).await.unwrap());
+        assert!(chain.sent().is_empty());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn crl_metrics_distinguish_clean_indeterminate_and_revoked_checks() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let clean = CrlTestServer::ok(&CrlTestServer::der(None));
+                let plan = signed_fixture_plan();
+                let serial = crl::CertCrlInfo::from_cert_plans(&plan.certs).unwrap()[1]
+                    .serial_number
+                    .clone();
+                let revoked = CrlTestServer::ok(&CrlTestServer::der(Some(&serial)));
+                let invalid = CrlTestServer::ok(b"invalid DER");
+                for responses in [
+                    vec![clean.clone(), clean.clone()],
+                    vec![invalid.clone(), clean.clone()],
+                    vec![clean, revoked.clone()],
+                    vec![invalid, revoked],
+                ] {
+                    let server = CrlTestServer::new(responses);
+                    let plan = signed_fixture_plan();
+                    let (manager, chain) = manager_with_crl(&plan, &server);
+                    chain.0.lock().unwrap().registered.insert(plan.signer);
+                    let _ = manager.check_crls(&plan, &CancellationToken::new()).await;
+                }
+            });
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        for (outcome, expected) in [
+            (RegistrarMetrics::CRL_OUTCOME_CLEAN, 1),
+            (RegistrarMetrics::CRL_OUTCOME_INDETERMINATE, 2),
+            (RegistrarMetrics::CRL_OUTCOME_REVOKED, 2),
+        ] {
+            let count: u64 = snapshot
+                .iter()
+                .filter(|(key, _, _, _)| {
+                    key.key().name() == "base_registrar.crl_check_outcomes_total"
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "outcome" && label.value() == outcome)
+                })
+                .map(|(_, _, _, value)| match value {
+                    DebugValue::Counter(count) => *count,
+                    other => panic!("expected counter, got {other:?}"),
+                })
+                .sum();
+            assert_eq!(count, expected, "CRL outcome {outcome}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_revoked_deregistration_backoff_stops_retry() {
+        let plan = synthetic_plan(SIGNER_A);
+        let (manager, chain) = manager_with_plan(&plan);
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+        chain.set_outcomes([MockTxOutcome::Error(TxManagerError::Rpc("temporary".into()))]);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task =
+            tokio::spawn(
+                async move { manager.submit_deregistration(SIGNER_A, &task_cancel).await },
+            );
+        while chain.sent().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        assert!(chain.0.lock().unwrap().registered.contains(&SIGNER_A));
+        assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
+    }
+
+    fn signed_fixture_plan() -> RegistrationPlan {
+        let raw = hex::decode(include_str!("testdata/nitro_attestation.hex").trim()).unwrap();
+        AttestationPlanner::prepare_registration_plan(&raw).unwrap()
+    }
+
+    fn forged_attestation() -> (Vec<u8>, RegistrationPlan) {
+        let raw = hex::decode(include_str!("testdata/nitro_attestation.hex").trim()).unwrap();
+        let signer = signer_from_private_key(&HARDHAT_KEY_1);
+        let cose = crate::NitroCose::parse_sign1(&raw).unwrap();
+        let mut payload: Value = ciborium::de::from_reader(cose.payload.as_slice()).unwrap();
+        for (key, value) in payload.as_map_mut().unwrap() {
+            match key.as_text().unwrap() {
+                "nonce" => {
+                    *value = Value::Bytes(
+                        TestManager::attestation_nonce_for(TEST_REGISTRY_ADDRESS, signer).to_vec(),
+                    )
+                }
+                "timestamp" => *value = Value::Integer((TestManager::now().1 - 1_000).into()),
+                "public_key" => *value = Value::Bytes(public_key_from_private(&HARDHAT_KEY_1)),
+                _ => {}
+            }
+        }
+        let mut encoded_payload = Vec::new();
+        ciborium::ser::into_writer(&payload, &mut encoded_payload).unwrap();
+        let envelope = Value::Array(vec![
+            Value::Bytes(vec![0xa1, 0x01, 0x38, 0x22]),
+            Value::Map(vec![]),
+            Value::Bytes(encoded_payload),
+            Value::Bytes(cose.signature),
+        ]);
+        let mut attestation = Vec::new();
+        ciborium::ser::into_writer(&envelope, &mut attestation).unwrap();
+        let plan = AttestationPlanner::prepare_registration_plan(&attestation).unwrap();
+        (attestation, plan)
+    }
+
+    fn manager_with_crl(
+        plan: &RegistrationPlan,
+        server: &CrlTestServer,
+    ) -> (Arc<TestManager>, MockChain) {
+        let max_age = Duration::from_secs(TestManager::now().0 - plan.timestamp / 1000 + 3600);
+        let (mut manager, chain) =
+            manager_with_config(plan, DEFAULT_MAX_TX_RETRIES, TEST_RETRY_DELAY, max_age);
+        Arc::get_mut(&mut manager).unwrap().crl_http_client = Some(server.client.clone());
+        (manager, chain)
+    }
+
+    #[tokio::test]
+    async fn forged_public_attestation_cannot_deregister_another_signer() {
+        for onchain_revoked in [true, false] {
+            let clean = CrlTestServer::ok(&CrlTestServer::der(None));
+            let (_, original) = forged_attestation();
+            let serial = crl::CertCrlInfo::from_cert_plans(&original.certs).unwrap()[1]
+                .serial_number
+                .clone();
+            let server = CrlTestServer::new(vec![
+                clean,
+                CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
+            ]);
+            let (attestation, plan) = forged_attestation();
+            let (manager, chain) = manager_with_crl(&plan, &server);
+            {
+                let mut state = chain.0.lock().unwrap();
+                state.registered.insert(plan.signer);
+                if onchain_revoked {
+                    state.revoked.insert(plan.certs[0].revocation_id);
+                }
+            }
+
+            let result = manager
+                .register_signer(
+                    TEST_INSTANCE,
+                    plan.signer,
+                    &attestation,
+                    &CancellationToken::new(),
+                )
+                .await;
+
+            assert!(
+                chain.sent().is_empty(),
+                "forged payload submitted a destructive transaction: {result:?}"
+            );
+            assert!(chain.0.lock().unwrap().registered.contains(&plan.signer));
+            assert!(matches!(result, Err(RegistrarError::Planning(_))));
+            let result = manager
+                .register_plan(
+                    TEST_INSTANCE,
+                    plan.signer,
+                    plan.clone(),
+                    Some(synthetic_hints()),
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(matches!(result, Err(RegistrarError::Planning(_))));
+            assert!(chain.sent().is_empty(), "prepared hints must not bypass authentication");
+        }
+    }
+
+    #[tokio::test]
+    async fn tampered_plan_with_prepared_hints_cannot_submit_transactions() {
+        for revoked in [true, false] {
+            let mut plan = signed_fixture_plan();
+            plan.signer = signer_from_private_key(&HARDHAT_KEY_1);
+            plan.nonce = Some(
+                TestManager::attestation_nonce_for(TEST_REGISTRY_ADDRESS, plan.signer).to_vec(),
+            );
+            plan.timestamp = TestManager::now().1 - 1000;
+            let (manager, chain) = manager_with_plan(&plan);
+            if revoked {
+                let mut state = chain.0.lock().unwrap();
+                state.registered.insert(plan.signer);
+                state.revoked.insert(plan.certs[0].revocation_id);
+            }
+            let result = manager
+                .register_plan(
+                    TEST_INSTANCE,
+                    plan.signer,
+                    plan,
+                    Some(synthetic_hints()),
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(matches!(result, Err(RegistrarError::Planning(_))));
+            assert!(chain.sent().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn crl_failures_block_registration_without_register_transaction() {
+        let responses = [
+            ("network", "error sending request", Vec::new()),
+            (
+                "HTTP",
+                "HTTP 503",
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            ),
+            (
+                "body-read",
+                "failed to read body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
+            ),
+            (
+                "size",
+                "response too large",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10485761\r\n\r\n".to_vec(),
+            ),
+            ("DER", "CRL parse error", CrlTestServer::ok(b"invalid DER")),
+            ("unadvertised size", "response too large", {
+                let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+                response.resize(response.len() + 10 * 1024 * 1024 + 1, 0);
+                response
+            }),
+        ];
+        for (kind, expected_error, response) in responses {
+            let server =
+                CrlTestServer::new(vec![response, CrlTestServer::ok(&CrlTestServer::der(None))]);
+            let (attestation, plan) = forged_attestation();
+            let (manager, chain) = manager_with_crl(&plan, &server);
+            chain.precache(&plan, plan.certs.len());
+            let result = manager
+                .register_plan(
+                    TEST_INSTANCE,
+                    plan.signer,
+                    plan.clone(),
+                    Some(synthetic_hints()),
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                matches!(&result, Err(RegistrarError::Crl(error)) if error.to_string().contains(expected_error)),
+                "{kind}: expected {expected_error}, got {result:?}"
+            );
+            assert!(
+                chain.sent().is_empty(),
+                "{kind}: indeterminate CRL must not submit registerSigner"
+            );
+            let result = manager
+                .register_signer(
+                    TEST_INSTANCE,
+                    plan.signer,
+                    &attestation,
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(RegistrarError::Crl(_))),
+                "{kind}: public admission must reject indeterminate CRL, got {result:?}"
+            );
+            chain.0.lock().unwrap().registered.insert(plan.signer);
+            let result = manager
+                .register_signer(
+                    TEST_INSTANCE,
+                    plan.signer,
+                    &attestation,
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                matches!(result, Err(RegistrarError::Crl(_))),
+                "{kind}: already-registered CRL must remain indeterminate"
+            );
+            assert!(
+                chain.0.lock().unwrap().registered.contains(&plan.signer),
+                "indeterminate status is not evidence for deregistration"
+            );
+            assert!(
+                chain.sent().is_empty(),
+                "{kind}: public admission must not submit any transaction"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn crl_revocation_blocks_new_registration_and_retries_deregistration_next_cycle() {
+        let plan = signed_fixture_plan();
+        let serial =
+            crl::CertCrlInfo::from_cert_plans(&plan.certs).unwrap()[0].serial_number.clone();
+        let server = CrlTestServer::new(vec![
+            CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
+            CrlTestServer::ok(&CrlTestServer::der(None)),
+        ]);
+        let plan = signed_fixture_plan();
+        let (manager, chain) = manager_with_crl(&plan, &server);
+        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
+            "expected confirmed revocation, got {result:?}"
+        );
+        assert_eq!(
+            chain.tx_count_to(TEST_REGISTRY_ADDRESS),
+            0,
+            "confirmed revocation must not register a new signer"
+        );
+        assert!(chain.0.lock().unwrap().revoked.contains(&plan.certs[0].revocation_id));
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+        chain.set_outcomes([MockTxOutcome::Error(TxManagerError::ExecutionReverted {
+            data: None,
+            reason: Some("temporary authorization failure".into()),
+        })]);
+        for _ in 0..2 {
+            let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
+            assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
+        }
+        assert!(
+            !chain.0.lock().unwrap().registered.contains(&plan.signer),
+            "durable sentinel must not short-circuit subsequent deregistration retries"
+        );
+        assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 2);
+    }
+
+    #[tokio::test]
+    async fn crl_partial_failure_deregisters_registered_signer_even_if_persistence_fails() {
+        let original = signed_fixture_plan();
+        let serial =
+            crl::CertCrlInfo::from_cert_plans(&original.certs).unwrap()[1].serial_number.clone();
+        let server = CrlTestServer::new(vec![
+            CrlTestServer::ok(b"invalid DER"),
+            CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
+        ]);
+        let plan = signed_fixture_plan();
+        let (manager, chain) = manager_with_crl(&plan, &server);
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+        chain.set_outcomes([MockTxOutcome::Error(TxManagerError::ExecutionReverted {
+            data: None,
+            reason: Some("not authorized".into()),
+        })]);
+        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
+        assert!(
+            matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
+            "partial failure must retain confirmed revocation: {result:?}"
+        );
+        assert!(
+            !chain.0.lock().unwrap().registered.contains(&plan.signer),
+            "persistence failure must not prevent explicit deregisterSigner"
+        );
+        assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
     }
 
     #[tokio::test]
@@ -1642,7 +2044,7 @@ mod tests {
         let plan = synthetic_plan(SIGNER_A);
         let (manager, chain) = manager_with_plan(&plan);
 
-        register_prepared(&manager, plan).await.unwrap();
+        cache_and_register(&manager, plan).await.unwrap();
 
         assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 4);
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
@@ -1655,7 +2057,7 @@ mod tests {
             let (manager, chain) = manager_with_plan(&plan);
             chain.precache(&plan, prefix);
 
-            register_prepared(&manager, plan).await.unwrap();
+            cache_and_register(&manager, plan).await.unwrap();
 
             assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 4 - prefix, "prefix {prefix}");
             assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1, "prefix {prefix}");
@@ -1668,7 +2070,7 @@ mod tests {
         let (manager, chain) = manager_with_plan(&plan);
         chain.precache(&plan, 3);
 
-        register_prepared(&manager, plan).await.unwrap();
+        cache_and_register(&manager, plan).await.unwrap();
 
         assert_eq!(chain.sent().len(), 2);
         assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 1);
@@ -1681,7 +2083,7 @@ mod tests {
         let (manager, chain) = manager_with_plan(&plan);
         chain.precache(&plan, 4);
 
-        register_prepared(&manager, plan).await.unwrap();
+        cache_and_register(&manager, plan).await.unwrap();
 
         assert_eq!(chain.sent().len(), 1);
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
@@ -1706,11 +2108,11 @@ mod tests {
         }
         let first = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { register_prepared(&manager, plan_a).await })
+            tokio::spawn(async move { cache_and_register(&manager, plan_a).await })
         };
         let second = {
             let manager = Arc::clone(&manager);
-            tokio::spawn(async move { register_prepared(&manager, plan_b).await })
+            tokio::spawn(async move { cache_and_register(&manager, plan_b).await })
         };
 
         first.await.unwrap().unwrap();
@@ -1730,7 +2132,7 @@ mod tests {
             let (manager, chain) = manager_with_plan(&plan);
             chain.set_outcomes([first_outcome]);
 
-            register_prepared(&manager, plan).await.unwrap();
+            cache_and_register(&manager, plan).await.unwrap();
 
             assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 4);
             assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
@@ -1750,7 +2152,7 @@ mod tests {
                 std::iter::repeat_n(MockTxOutcome::Success, 4).chain([final_outcome]),
             );
 
-            register_prepared(&manager, plan).await.unwrap();
+            cache_and_register(&manager, plan).await.unwrap();
 
             assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
         }
@@ -1763,7 +2165,7 @@ mod tests {
         chain.precache(&plan, 1);
         chain.0.lock().unwrap().cached.get_mut(&plan.certs[0].cert_hash).unwrap().1.not_after = 1;
 
-        let result = register_prepared(&manager, plan).await;
+        let result = cache_and_register(&manager, plan).await;
 
         assert!(matches!(result, Err(RegistrarError::ExpiredCertificate { .. })));
         assert!(chain.sent().is_empty());
@@ -1771,32 +2173,66 @@ mod tests {
 
     #[tokio::test]
     async fn root_and_certificate_revocations_are_rejected_before_cache_transactions() {
-        for cert_id in [PINNED_ROOT_CERT_HASH, B256::repeat_byte(0x12)] {
-            let plan = synthetic_plan(SIGNER_A);
+        let plan = signed_fixture_plan();
+        for cert_id in [PINNED_ROOT_CERT_HASH, plan.certs[1].revocation_id] {
             let (manager, chain) = manager_with_plan(&plan);
             chain.0.lock().unwrap().revoked.insert(cert_id);
 
-            let result = register_prepared(&manager, plan).await;
+            let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
 
             assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
             assert!(chain.sent().is_empty());
         }
     }
 
-    #[tokio::test]
-    async fn already_registered_signer_still_checks_revocation_state() {
-        let plan = synthetic_plan(SIGNER_A);
+    #[tokio::test(start_paused = true)]
+    async fn transient_is_revoked_failures_retry_inline_and_fail_closed_when_exhausted() {
+        let (attestation, plan) = forged_attestation();
+
         let (manager, chain) = manager_with_plan(&plan);
         {
             let mut state = chain.0.lock().unwrap();
-            state.registered.insert(SIGNER_A);
+            state.registered.insert(plan.signer);
+            state.transient_is_revoked_failures = 1;
+        }
+        manager
+            .register_signer(TEST_INSTANCE, plan.signer, &attestation, &CancellationToken::new())
+            .await
+            .expect("a single transient isRevoked failure should be retried inline");
+        assert!(chain.0.lock().unwrap().registered.contains(&plan.signer));
+        assert!(chain.sent().is_empty());
+
+        let (manager, chain) = manager_with_plan(&plan);
+        chain.0.lock().unwrap().transient_is_revoked_failures = usize::MAX;
+        let result = manager
+            .register_signer(TEST_INSTANCE, plan.signer, &attestation, &CancellationToken::new())
+            .await;
+        assert!(
+            matches!(&result, Err(RegistrarError::Contract(error)) if error.is_transient()),
+            "unknown revocation status must fail closed, got {result:?}"
+        );
+        assert!(!chain.0.lock().unwrap().registered.contains(&plan.signer));
+        assert!(chain.sent().is_empty(), "exhausted retries must not submit registerSigner");
+    }
+
+    #[tokio::test]
+    async fn already_registered_signer_still_checks_revocation_state() {
+        let plan = signed_fixture_plan();
+        let (manager, chain) = manager_with_plan(&plan);
+        {
+            let mut state = chain.0.lock().unwrap();
+            state.registered.insert(plan.signer);
             state.revoked.insert(plan.certs[0].revocation_id);
         }
 
-        let result = register_prepared(&manager, plan).await;
+        let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
 
         assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
-        assert!(chain.sent().is_empty());
+        assert!(
+            !chain.0.lock().unwrap().registered.contains(&plan.signer),
+            "revoked registered signer must be explicitly deregistered"
+        );
+        assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
     }
 
     #[tokio::test]
@@ -1807,7 +2243,7 @@ mod tests {
         chain.0.lock().unwrap().cached.get_mut(&plan.certs[0].cert_hash).unwrap().0 =
             B256::repeat_byte(0xfe);
 
-        let result = register_prepared(&manager, plan).await;
+        let result = cache_and_register(&manager, plan).await;
 
         assert!(
             matches!(result, Err(RegistrarError::InvalidAttestationProof(reason)) if reason.contains("parent cert mismatch"))
@@ -1848,7 +2284,15 @@ mod tests {
             }
             let (manager, chain) = manager_with_plan(&plan);
 
-            let result = register_prepared(&manager, plan).await;
+            let result = manager
+                .register_plan(
+                    TEST_INSTANCE,
+                    plan.signer,
+                    plan,
+                    Some(synthetic_hints()),
+                    &CancellationToken::new(),
+                )
+                .await;
 
             assert!(result.is_err());
             assert!(chain.sent().is_empty());
@@ -1871,7 +2315,7 @@ mod tests {
         chain.set_outcomes([MockTxOutcome::Error(TxManagerError::Rpc("temporary".into()))]);
         let start = tokio::time::Instant::now();
 
-        register_prepared(&manager, plan).await.unwrap();
+        cache_and_register(&manager, plan).await.unwrap();
 
         assert_eq!(start.elapsed(), TEST_RETRY_DELAY);
         assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 5);
@@ -1903,7 +2347,7 @@ mod tests {
                     let plan = synthetic_plan(SIGNER_A);
                     let (manager, chain) = manager_with_plan(&plan);
                     chain.set_outcomes([outcome]);
-                    register_prepared(&manager, plan).await.unwrap();
+                    cache_and_register(&manager, plan).await.unwrap();
                 }
             });
         });
@@ -1960,96 +2404,19 @@ mod tests {
             cancel_task.cancel();
         });
 
-        manager
-            .register_plan(TEST_INSTANCE, SIGNER_A, plan, Some(synthetic_hints()), &cancel)
+        let cached = manager
+            .ensure_cert_cached(
+                &plan.certs[0],
+                &synthetic_hints().cert_signature_hints[0],
+                plan.signer,
+                plan.timestamp,
+                &cancel,
+            )
             .await
             .unwrap();
+        assert!(!cached);
 
         assert_eq!(chain.sent().len(), 1);
-    }
-
-    fn resolution(entries: &[(&str, Address)]) -> DiscoveryResolution {
-        DiscoveryResolution {
-            registerable: entries
-                .iter()
-                .map(|(endpoint, signer)| RegisterableSigner {
-                    instance: healthy_prover_instance(endpoint),
-                    signer: *signer,
-                    attestation: b"synthetic-attestation".to_vec(),
-                })
-                .collect(),
-            active_signers: HashSet::new(),
-            unresolved_instance_ids: HashSet::new(),
-        }
-    }
-
-    fn spawn_pending(
-        tasks: &mut ProofTaskSet,
-        signer: Address,
-        instance_id: &str,
-    ) -> CancellationToken {
-        let cancel = CancellationToken::new();
-        let handle = tasks.tasks.spawn(std::future::pending::<(Address, Result<()>)>());
-        tasks.pending.insert(
-            signer,
-            PendingRegistration {
-                instance_id: instance_id.into(),
-                task_id: handle.id(),
-                cancel: cancel.clone(),
-            },
-        );
-        cancel
-    }
-
-    async fn abort_tasks(tasks: &mut ProofTaskSet) {
-        tasks.tasks.abort_all();
-        while tasks.tasks.join_next().await.is_some() {}
-        tasks.pending.clear();
-    }
-
-    #[tokio::test]
-    async fn reconciliation_deduplicates_preserves_unresolved_and_cancels_absent_tasks() {
-        let plan = synthetic_plan(SIGNER_A);
-        let (manager, _) = manager_with_plan(&plan);
-        let mut tasks = ProofTaskSet::default();
-        let pending_cancel = spawn_pending(&mut tasks, SIGNER_A, TEST_INSTANCE);
-        let unresolved = DiscoveryResolution {
-            unresolved_instance_ids: HashSet::from([TEST_INSTANCE.into()]),
-            ..Default::default()
-        };
-        manager.reconcile_proof_tasks(&unresolved, &mut tasks, &CancellationToken::new());
-        assert!(!pending_cancel.is_cancelled());
-
-        manager.reconcile_proof_tasks(
-            &resolution(&[(EP1, SIGNER_A), (EP2, SIGNER_A)]),
-            &mut tasks,
-            &CancellationToken::new(),
-        );
-        assert_eq!(tasks.pending.len(), 1);
-
-        manager.reconcile_proof_tasks(
-            &DiscoveryResolution::default(),
-            &mut tasks,
-            &CancellationToken::new(),
-        );
-        assert!(pending_cancel.is_cancelled());
-        abort_tasks(&mut tasks).await;
-    }
-
-    #[tokio::test]
-    async fn reconciliation_spawns_one_task_per_distinct_signer() {
-        let plan = synthetic_plan(SIGNER_A);
-        let (manager, _) = manager_with_plan(&plan);
-        let mut tasks = ProofTaskSet::default();
-
-        manager.reconcile_proof_tasks(
-            &resolution(&[(EP1, SIGNER_A), (EP2, SIGNER_B)]),
-            &mut tasks,
-            &CancellationToken::new(),
-        );
-
-        assert_eq!(tasks.pending.len(), 2);
-        abort_tasks(&mut tasks).await;
     }
 
     #[tokio::test]
@@ -2058,10 +2425,20 @@ mod tests {
         let (manager, chain) = manager_with_plan(&plan);
         chain.0.lock().unwrap().registered.extend([SIGNER_A, SIGNER_B]);
 
-        manager
-            .run_orphan_dereg(&HashSet::from([SIGNER_A]), &CancellationToken::new())
-            .await
+        let protected = crate::SignerReconciler::new(2)
+            .step(
+                vec![(
+                    healthy_prover_instance(EP1),
+                    crate::InstanceObservation::Resolved {
+                        signers: vec![SIGNER_A],
+                        registerable: vec![],
+                    },
+                )],
+                std::iter::empty(),
+            )
+            .orphan_cleanup
             .unwrap();
+        manager.run_orphan_dereg(&protected, &CancellationToken::new()).await.unwrap();
 
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
         let sent = chain.sent();
@@ -2075,7 +2452,10 @@ mod tests {
         let (manager, chain) = manager_with_plan(&plan);
         manager.registry.stall_get_registered.store(true, Ordering::SeqCst);
         let cancel = CancellationToken::new();
-        let protected = HashSet::new();
+        let protected = crate::SignerReconciler::new(2)
+            .step(vec![], std::iter::empty())
+            .orphan_cleanup
+            .unwrap();
         let run = manager.run_orphan_dereg(&protected, &cancel);
         tokio::pin!(run);
         tokio::select! {

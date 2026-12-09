@@ -1,7 +1,10 @@
 use alloy_primitives::{Address, U256};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::test_config::{TxTypeConfig, WeightedTxType};
+use super::{
+    parsing::require_address,
+    test_config::{TxTypeConfig, WeightedTxType},
+};
 use crate::{
     utils::{BaselineError, Result},
     workload::{RealTokenAcquisition, RealTokenPairTokenSetup, RealTokenSetup},
@@ -80,7 +83,7 @@ pub enum RealTokenAcquisitionConfig {
         /// WETH input amount per sender.
         amount_in: U256,
         /// Minimum pair-token output amount.
-        #[serde(default = "default_zero_amount")]
+        #[serde(default)]
         min_amount_out: U256,
     },
     /// Aerodrome Slipstream `exactInputSingle` route.
@@ -96,7 +99,7 @@ pub enum RealTokenAcquisitionConfig {
         /// WETH input amount per sender.
         amount_in: U256,
         /// Minimum pair-token output amount.
-        #[serde(default = "default_zero_amount")]
+        #[serde(default)]
         min_amount_out: U256,
     },
 }
@@ -118,12 +121,7 @@ pub(super) fn parse_real_token_setup(
         ));
     }
 
-    let weth = setup.weth.ok_or_else(|| {
-        BaselineError::Config(
-            "real_token_setup weth is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                .into(),
-        )
-    })?;
+    let weth = require_address(setup.weth, "real_token_setup weth")?;
     let weth_amount_per_sender = setup.weth_amount_per_sender;
     if weth_amount_per_sender == U256::ZERO {
         return Err(BaselineError::Config(
@@ -131,12 +129,7 @@ pub(super) fn parse_real_token_setup(
         ));
     }
 
-    let pair_token = setup.pair_token.token.ok_or_else(|| {
-        BaselineError::Config(
-            "real_token_setup pair_token token is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                .into(),
-        )
-    })?;
+    let pair_token = require_address(setup.pair_token.token, "real_token_setup pair_token token")?;
     if pair_token == weth {
         return Err(BaselineError::Config(
             "real_token_setup pair_token must differ from weth".into(),
@@ -194,13 +187,19 @@ fn validate_real_token_pair_matches_swaps(
                 })?;
                 (token_in, token_out)
             }
+            TxTypeConfig::UniswapV3Liquidity(payload) => (payload.token0, payload.token1),
             TxTypeConfig::Transfer
+            | TxTypeConfig::Eip8430Transfer
             | TxTypeConfig::Calldata { .. }
+            | TxTypeConfig::X402
+            | TxTypeConfig::TokenMove { .. }
             | TxTypeConfig::Erc20 { .. }
             | TxTypeConfig::B20
             | TxTypeConfig::Precompile { .. }
             | TxTypeConfig::Storage { .. }
             | TxTypeConfig::DoubleCounter { .. }
+            | TxTypeConfig::AaBundle { .. }
+            | TxTypeConfig::RevertArb { .. }
             | TxTypeConfig::Osaka { .. } => continue,
         };
         saw_swap = true;
@@ -232,12 +231,8 @@ fn parse_real_token_acquisition(
             amount_in,
             min_amount_out,
         } => {
-            let router = router.ok_or_else(|| {
-                BaselineError::Config(
-                    "real_token_setup uniswap_v3_exact_input router is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                        .into(),
-                )
-            })?;
+            let router =
+                require_address(*router, "real_token_setup uniswap_v3_exact_input router")?;
             let max_u24: u32 = (1 << 24) - 1;
             if *fee > max_u24 {
                 return Err(BaselineError::Config(format!(
@@ -262,12 +257,8 @@ fn parse_real_token_acquisition(
             amount_in,
             min_amount_out,
         } => {
-            let router = router.ok_or_else(|| {
-                BaselineError::Config(
-                    "real_token_setup aerodrome_cl_exact_input router is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                        .into(),
-                )
-            })?;
+            let router =
+                require_address(*router, "real_token_setup aerodrome_cl_exact_input router")?;
             if !(-8_388_608..=8_388_607).contains(tick_spacing) {
                 return Err(BaselineError::Config(format!(
                     "real_token_setup acquisition tick_spacing {tick_spacing} exceeds i24 range"
@@ -286,10 +277,6 @@ fn parse_real_token_acquisition(
             })
         }
     }
-}
-
-const fn default_zero_amount() -> U256 {
-    U256::ZERO
 }
 
 const fn default_uniswap_v3_fee() -> u32 {
@@ -311,7 +298,6 @@ mod tests {
     fn parse_real_token_setup_for_random_direction_swap_parity() {
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 chain_id: 8453
 real_token_setup:
   enabled: true
@@ -361,7 +347,6 @@ transactions:
     fn real_token_setup_approval_amount_max_sentinel() {
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 chain_id: 8453
 real_token_setup:
   enabled: true
@@ -394,7 +379,6 @@ transactions:
     fn real_token_setup_approval_amount_numeric_literal() {
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 chain_id: 8453
 real_token_setup:
   enabled: true
@@ -427,7 +411,6 @@ transactions:
     fn real_token_setup_requires_mainnet_guard() {
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 real_token_setup:
   enabled: true
   weth: "0x4200000000000000000000000000000000000006"
@@ -457,7 +440,6 @@ transactions:
     fn real_token_setup_rejects_non_pair_swap_tokens() {
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 real_token_setup:
   enabled: true
   allow_chain_id_8453: true
@@ -488,7 +470,6 @@ transactions:
     fn real_token_setup_reports_missing_addresses_for_harnessless_runs() {
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 real_token_setup:
   enabled: true
   weth_amount_per_sender: "800000000000000000"

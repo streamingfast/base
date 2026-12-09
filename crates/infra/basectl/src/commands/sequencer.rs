@@ -12,9 +12,8 @@ use url::Url;
 
 use crate::{
     ConductorClusterSnapshot, ConductorControl, ConductorNodeConfig, ConductorNodeStatus,
-    ConductorSource, Confirm, JsonOutput, KeyValueTable, MonitoringConfig, NodeMetricsJson,
-    OptionalValue, SequencerCommandError, StateConvergenceTimeoutError, fetch_sequencer_active,
-    start_sequencer, stop_sequencer,
+    ConductorSource, Confirm, ConsensusClient, JsonOutput, KeyValueTable, MonitoringConfig,
+    NodeMetricsJson, OptionalValue, SequencerCommandError, StateConvergenceTimeoutError,
 };
 
 /// Inspect and control sequencer activity on HA conductor nodes.
@@ -158,18 +157,14 @@ async fn run_start(
         sequencer_active = ?status.and_then(|status| status.sequencer_active),
         "resolved sequencer start target"
     );
-    let leadership_status = match ensure_start_allowed(&snapshot, node, status) {
-        Ok(leadership_status) => leadership_status,
-        Err(error) => {
-            warn!(
-                error = %error,
-                node = %node.name,
-                cl_rpc = %node.cl_rpc,
-                "sequencer start preflight failed"
-            );
-            return Err(error.into());
-        }
-    };
+    let leadership_status = ensure_start_allowed(&snapshot, node, status).inspect_err(|error| {
+        warn!(
+            error = %error,
+            node = %node.name,
+            cl_rpc = %node.cl_rpc,
+            "sequencer start preflight failed"
+        );
+    })?;
     if matches!(leadership_status, LeadershipStatus::Unknown) {
         warn!(
             node = %node.name,
@@ -178,31 +173,25 @@ async fn run_start(
         );
     }
     let (unsafe_head, unsafe_head_source) =
-        match resolve_start_hash(&snapshot, node, args.unsafe_head.as_deref()) {
-            Ok(value) => value,
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    node = %node.name,
-                    cl_rpc = %node.cl_rpc,
-                    "failed to resolve sequencer start unsafe head"
-                );
-                return Err(error.into());
-            }
-        };
-    if let Err(error) =
-        ensure_start_request_matches_observed_head(status, unsafe_head, unsafe_head_source)
-    {
-        warn!(
-            error = %error,
-            node = %node.name,
-            cl_rpc = %node.cl_rpc,
-            unsafe_head = %unsafe_head,
-            unsafe_head_source = %unsafe_head_source.as_str(),
-            "sequencer start unsafe head validation failed"
-        );
-        return Err(error.into());
-    }
+        resolve_start_hash(&snapshot, node, args.unsafe_head.as_deref()).inspect_err(|error| {
+            warn!(
+                error = %error,
+                node = %node.name,
+                cl_rpc = %node.cl_rpc,
+                "failed to resolve sequencer start unsafe head"
+            );
+        })?;
+    ensure_start_request_matches_observed_head(status, unsafe_head, unsafe_head_source)
+        .inspect_err(|error| {
+            warn!(
+                error = %error,
+                node = %node.name,
+                cl_rpc = %node.cl_rpc,
+                unsafe_head = %unsafe_head,
+                unsafe_head_source = %unsafe_head_source.as_str(),
+                "sequencer start unsafe head validation failed"
+            );
+        })?;
     let prompt =
         format!("Start sequencer on {} ({}) at {}? [y/N] ", node.name, node.cl_rpc, unsafe_head);
     if !Confirm::prompt_or_abort(&prompt, args.yes)? {
@@ -218,8 +207,10 @@ async fn run_start(
         unsafe_head_source = %unsafe_head_source.as_str(),
         "calling admin_startSequencer"
     );
-    start_sequencer(&node.cl_rpc, unsafe_head).await?;
-    wait_for_expected_state(node, SequencerAction::Start, Some(unsafe_head)).await?;
+    let cl_client = ConsensusClient::connect(&node.cl_rpc)?
+        .with_timeout(ConsensusClient::SEQUENCER_ADMIN_TIMEOUT);
+    cl_client.start_sequencer(unsafe_head).await?;
+    wait_for_expected_state(node, &cl_client, SequencerAction::Start, Some(unsafe_head)).await?;
     info!(
         network = %config.name,
         node = %node.name,
@@ -257,15 +248,14 @@ async fn run_stop(
         sequencer_active = ?status.and_then(|status| status.sequencer_active),
         "resolved sequencer stop target"
     );
-    if let Err(error) = ensure_stop_allowed(node, status) {
+    ensure_stop_allowed(node, status).inspect_err(|error| {
         warn!(
             error = %error,
             node = %node.name,
             cl_rpc = %node.cl_rpc,
             "sequencer stop preflight failed"
         );
-        return Err(error.into());
-    }
+    })?;
     let prompt = format!("Stop sequencer on {} ({})? [y/N] ", node.name, node.cl_rpc);
     if !Confirm::prompt_or_abort(&prompt, args.yes)? {
         debug!(node = %node.name, cl_rpc = %node.cl_rpc, "sequencer stop confirmation declined");
@@ -278,11 +268,13 @@ async fn run_stop(
         cl_rpc = %node.cl_rpc,
         "calling admin_stopSequencer"
     );
-    let unsafe_head = stop_sequencer(&node.cl_rpc).await?;
+    let cl_client = ConsensusClient::connect(&node.cl_rpc)?
+        .with_timeout(ConsensusClient::SEQUENCER_ADMIN_TIMEOUT);
+    let unsafe_head = cl_client.stop_sequencer().await?;
     // A zero head means the sequencer stopped but the captured head is unavailable,
     // so do not surface it as a valid restart point.
     let captured_head = (unsafe_head != B256::ZERO).then_some(unsafe_head);
-    wait_for_expected_state(node, SequencerAction::Stop, captured_head).await?;
+    wait_for_expected_state(node, &cl_client, SequencerAction::Stop, captured_head).await?;
     info!(
         network = %config.name,
         node = %node.name,
@@ -430,6 +422,7 @@ fn parse_unsafe_head(raw: &str) -> Result<B256, SequencerCommandError> {
 
 async fn wait_for_expected_state(
     node: &ConductorNodeConfig,
+    cl_client: &ConsensusClient,
     action: SequencerAction,
     unsafe_head: Option<B256>,
 ) -> Result<(), SequencerCommandError> {
@@ -439,7 +432,7 @@ async fn wait_for_expected_state(
         unsafe_head,
         OBSERVATION_TIMEOUT,
         POLL_INTERVAL,
-        || fetch_sequencer_active(&node.cl_rpc),
+        || async { Ok(cl_client.sequencer_active().await?) },
     )
     .await
 }
@@ -864,8 +857,8 @@ mod tests {
         resolve_start_hash, wait_for_expected_state_with_fetch,
     };
     use crate::{
-        ConductorClusterSnapshot, ConductorNodeConfig, ConductorNodeStatus, NodeLookupError,
-        SEQUENCER_ACTIVE_RPC_TIMEOUT, SequencerCommandError,
+        ConductorClusterSnapshot, ConductorNodeConfig, ConductorNodeStatus, ConsensusClient,
+        NodeLookupError, SequencerCommandError,
     };
 
     fn node(name: &str) -> ConductorNodeConfig {
@@ -879,7 +872,6 @@ mod tests {
             docker_conductor: None,
             docker_el: None,
             docker_cl: None,
-            flashblocks_ws: None,
         }
     }
 
@@ -1141,7 +1133,7 @@ mod tests {
 
     #[test]
     fn observation_timeout_allows_two_full_status_polls() {
-        let minimum_timeout = SEQUENCER_ACTIVE_RPC_TIMEOUT
+        let minimum_timeout = ConsensusClient::SEQUENCER_ADMIN_TIMEOUT
             .checked_mul(REQUIRED_OBSERVATIONS as u32)
             .and_then(|timeout| {
                 POLL_INTERVAL

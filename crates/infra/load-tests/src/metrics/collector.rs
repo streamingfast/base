@@ -19,10 +19,8 @@ pub struct MetricsCollector {
     transactions: Vec<TransactionMetrics>,
     submitted_count: u64,
     failed_count: u64,
-    reverted_count: u64,
     failure_reasons: HashMap<String, u64>,
     rolling: RollingWindow,
-    flashblocks_rolling: RollingWindow,
     throughput_samples: Vec<ThroughputSample>,
     /// Fallback per-tx gas used for live throughput while the real receipt gas is
     /// still pending. Canonical gas arrives only in the end-of-run receipt pass, so
@@ -45,10 +43,8 @@ impl MetricsCollector {
             transactions: Vec::new(),
             submitted_count: 0,
             failed_count: 0,
-            reverted_count: 0,
             failure_reasons: HashMap::new(),
             rolling: RollingWindow::new(),
-            flashblocks_rolling: RollingWindow::new(),
             throughput_samples: Vec::new(),
             estimated_gas: 0,
             receipt_coverage: ReceiptCoverage::default(),
@@ -78,7 +74,7 @@ impl MetricsCollector {
         let at = metrics.confirmed_at.unwrap_or_else(Instant::now);
         // Canonical gas is backfilled later by the receipt pass, so a freshly landed
         // tx reports gas_used == 0. Use the estimate for the live rolling window
-        // (GPS, rate-limiter feedback); the final summary still uses real gas.
+        // (GPS); the final summary still uses real gas.
         let live_gas = if metrics.gas_used == 0 { self.estimated_gas } else { metrics.gas_used };
         if let Some(latency) = metrics.block_latency {
             self.rolling.push(live_gas, latency, at);
@@ -86,14 +82,6 @@ impl MetricsCollector {
             self.rolling.push_gas(live_gas, at);
         }
         self.transactions.push(metrics);
-    }
-
-    /// Records a flashblock observation from the WS stream.
-    ///
-    /// Called when a transaction is first seen in the flashblock websocket, using
-    /// the actual WS observation time — not canonical block confirmation time.
-    pub fn record_flashblock_observed(&mut self, latency: Duration, observed_at: Instant) {
-        self.flashblocks_rolling.push_latency(latency, observed_at);
     }
 
     /// Backfills gas, effective gas price, and revert status onto landed transactions
@@ -110,7 +98,7 @@ impl MetricsCollector {
         blocks_total: usize,
         blocks_failed: usize,
     ) {
-        let mut reverted = 0;
+        let mut reverted = 0u64;
         let mut matched = 0;
         for tx in &mut self.transactions {
             let Some(receipt) = receipts.get(&tx.tx_hash) else {
@@ -124,7 +112,6 @@ impl MetricsCollector {
             }
             matched += 1;
         }
-        self.reverted_count = reverted;
         let total = self.transactions.len();
         let missing = total - matched;
         self.receipt_coverage = ReceiptCoverage {
@@ -151,13 +138,21 @@ impl MetricsCollector {
     /// Records a failed transaction with a categorized reason.
     pub fn record_failed(&mut self, _tx_hash: TxHash, reason: &str) {
         self.failed_count += 1;
-        *self.failure_reasons.entry(reason.to_string()).or_insert(0) += 1;
+        self.add_failure_reason(reason, 1);
     }
 
     /// Records multiple failures with the same reason.
     pub fn record_failures(&mut self, reason: &str, count: u64) {
         self.failed_count += count;
-        *self.failure_reasons.entry(reason.to_string()).or_insert(0) += count;
+        self.add_failure_reason(reason, count);
+    }
+
+    fn add_failure_reason(&mut self, reason: &str, count: u64) {
+        if let Some(existing) = self.failure_reasons.get_mut(reason) {
+            *existing += count;
+        } else {
+            self.failure_reasons.insert(reason.to_owned(), count);
+        }
     }
 
     /// Returns the number of confirmed transactions.
@@ -194,11 +189,6 @@ impl MetricsCollector {
     pub const fn record_undrained_inventory(&mut self, transactions: u64, gas: u128) {
         self.undrained_transactions = transactions;
         self.undrained_gas = gas;
-    }
-
-    /// Returns the number of confirmed transactions that reverted.
-    pub const fn reverted_count(&self) -> u64 {
-        self.reverted_count
     }
 
     /// Generates a summary of collected metrics.
@@ -246,10 +236,8 @@ impl MetricsCollector {
         self.transactions.clear();
         self.submitted_count = 0;
         self.failed_count = 0;
-        self.reverted_count = 0;
         self.failure_reasons.clear();
         self.rolling = RollingWindow::new();
-        self.flashblocks_rolling = RollingWindow::new();
         self.throughput_samples.clear();
         self.estimated_gas = 0;
         self.receipt_coverage = ReceiptCoverage::default();
@@ -306,11 +294,6 @@ impl MetricsCollector {
                 .pacing_cycles
                 .iter()
                 .filter(|cycle| cycle.source == PacingCycleSource::Canonical)
-                .count() as u64,
-            flashblock_cycles: self
-                .pacing_cycles
-                .iter()
-                .filter(|cycle| cycle.source == PacingCycleSource::Flashblock)
                 .count() as u64,
             safety_cycles: self
                 .pacing_cycles
@@ -430,25 +413,6 @@ impl MetricsCollector {
     pub fn rolling_p50_p99(&mut self) -> (std::time::Duration, std::time::Duration) {
         self.rolling.p50_p99()
     }
-
-    /// Rolling 10-second flashblocks (p50, p99).
-    pub fn rolling_flashblocks_p50_p99(&mut self) -> (std::time::Duration, std::time::Duration) {
-        self.flashblocks_rolling.p50_p99()
-    }
-
-    /// Returns the average gas used per confirmed transaction.
-    ///
-    /// Before the end-of-run receipt pass backfills canonical gas, landed txs report
-    /// `gas_used == 0`; in that window this falls back to the configured estimate so
-    /// the rate limiter keeps a non-zero feedback signal.
-    pub fn avg_gas_used(&self) -> Option<u64> {
-        if self.transactions.is_empty() {
-            return None;
-        }
-        let total: u64 = self.transactions.iter().map(|t| t.gas_used).sum();
-        let avg = total / self.transactions.len() as u64;
-        if avg == 0 { (self.estimated_gas > 0).then_some(self.estimated_gas) } else { Some(avg) }
-    }
 }
 
 impl Default for MetricsCollector {
@@ -464,14 +428,7 @@ mod tests {
     use super::*;
 
     fn landed(tx_hash: TxHash, block_number: u64) -> TransactionMetrics {
-        TransactionMetrics::new(
-            tx_hash,
-            Some(Duration::from_millis(100)),
-            None,
-            0,
-            0,
-            Some(block_number),
-        )
+        TransactionMetrics::new(tx_hash, Some(Duration::from_millis(100)), 0, 0, Some(block_number))
     }
 
     fn receipt(tx_hash: TxHash, gas_used: u64, success: bool) -> BlockReceipt {
@@ -501,7 +458,6 @@ mod tests {
         let summary = collector.summarize(Duration::from_secs(1), None);
         assert_eq!(summary.gas.total_gas, 66_000, "gas backfilled from receipts");
         assert_eq!(summary.throughput.total_reverted, 1, "exactly one tx reverted");
-        assert_eq!(collector.reverted_count(), 1, "reverted_count set by apply_receipts");
         assert!(summary.receipt_coverage.is_complete(), "all txs matched, no failed blocks");
         assert_eq!(summary.receipt_coverage.transactions_matched, 2, "both txs enriched");
         assert_eq!(summary.receipt_coverage.transactions_missing, 0, "no missing receipts");
@@ -521,7 +477,6 @@ mod tests {
         let summary = collector.summarize(Duration::from_secs(1), None);
         assert_eq!(summary.gas.total_gas, 30_000, "only matched tx contributes gas");
         assert_eq!(summary.throughput.total_reverted, 0, "no reverts");
-        assert_eq!(collector.reverted_count(), 0, "unmatched tx stays non-reverted");
         let rc = summary.receipt_coverage;
         assert!(!rc.is_complete(), "one tx missing a receipt makes coverage incomplete");
         assert_eq!(rc.transactions_total, 2, "two confirmed txs");
@@ -557,11 +512,6 @@ mod tests {
         }
 
         assert!(collector.rolling_gps() > 0.0, "live GPS must use the estimate, not 0");
-        assert_eq!(
-            collector.avg_gas_used(),
-            Some(21_000),
-            "avg gas falls back to the estimate before receipts backfill real gas"
-        );
     }
 
     #[test]
@@ -570,7 +520,6 @@ mod tests {
         collector.record_confirmed(landed(TxHash::repeat_byte(1), 100));
 
         assert_eq!(collector.rolling_gps(), 0.0, "no estimate set → GPS stays 0");
-        assert_eq!(collector.avg_gas_used(), None, "no estimate and no real gas → None");
     }
 
     #[test]
@@ -586,14 +535,18 @@ mod tests {
 
         assert_eq!(summary.pacing.offered_gps, 5_000_000.0);
         assert_eq!(summary.pacing.canonical_cycles, 1);
-        assert_eq!(summary.pacing.flashblock_cycles, 0);
+        assert_eq!(summary.pacing.safety_cycles, 0);
     }
 
     #[test]
     fn pacing_counts_refill_sources() {
         let mut collector = MetricsCollector::new();
         collector.record_pacing_cycle(PacingCycleObservation {
-            source: PacingCycleSource::Flashblock,
+            source: PacingCycleSource::Canonical,
+            ..Default::default()
+        });
+        collector.record_pacing_cycle(PacingCycleObservation {
+            source: PacingCycleSource::Safety,
             ..Default::default()
         });
         collector.record_pacing_cycle(PacingCycleObservation {
@@ -603,9 +556,8 @@ mod tests {
 
         let summary = collector.summarize(Duration::from_secs(1), None);
 
-        assert_eq!(summary.pacing.canonical_cycles, 0);
-        assert_eq!(summary.pacing.flashblock_cycles, 1);
-        assert_eq!(summary.pacing.safety_cycles, 1);
+        assert_eq!(summary.pacing.canonical_cycles, 1);
+        assert_eq!(summary.pacing.safety_cycles, 2);
     }
 
     #[test]

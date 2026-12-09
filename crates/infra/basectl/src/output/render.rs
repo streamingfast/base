@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
 
 use ratatui::{
     prelude::*,
@@ -6,86 +6,80 @@ use ratatui::{
 };
 
 use crate::{
-    app::{DaTracker, FlashblockEntry, L1Block, L1BlockFilter, LoadingState},
-    output::{COLOR_BASE_BLUE, COLOR_GAS_FILL, COLOR_ROW_SELECTED, COLOR_TARGET, Format},
-    rpc::L1ConnectionMode,
+    app::{DaTracker, L1Block, L1BlockFilter, LoadingState},
+    output::{COLOR_BASE_BLUE, COLOR_ROW_SELECTED, Format},
+    rpc::ConnectionMode,
 };
 
-const EIGHTH_BLOCKS: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+/// Gas below target fades from cool at zero to bright at the target, staying
+/// readable on dark terminals at low usage.
+const GAS_COLOR_COOL: (u8, u8, u8) = (40, 90, 200);
+const GAS_COLOR_BRIGHT: (u8, u8, u8) = (120, 200, 255);
+/// Fill color when the gas target is unknown.
+const COLOR_GAS_FILL: Color = Color::Rgb(100, 180, 255);
+/// Gas above target fades from warm at the target to hot at the gas limit.
 const GAS_COLOR_WARM: (u8, u8, u8) = (255, 200, 80);
 const GAS_COLOR_HOT: (u8, u8, u8) = (255, 60, 60);
+const COLOR_GAS_TARGET: Color = Color::Rgb(255, 200, 100);
 
-/// Builds a styled gas usage bar line with target marker.
+/// Left-aligned partial blocks filling one to seven eighths of a cell.
+const EIGHTH_BLOCKS: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+
+/// Builds a `width`-character bar of one block's gas used relative to its gas limit.
+///
+/// Each cell resolves eighths using partial block glyphs. Gas up to `gas_target`
+/// fades from cool to bright blue as it approaches `gas_target`, then from warm
+/// yellow at the target to hot red at the limit. While the bar has not reached
+/// the target's cell, a `│` marks it.
 pub fn build_gas_bar(
     gas_used: u64,
     gas_limit: u64,
-    elasticity: u64,
-    bar_chars: usize,
+    gas_target: Option<u64>,
+    width: usize,
 ) -> Line<'static> {
     if gas_limit == 0 {
-        return Line::from("-".to_string());
+        return Line::from("-");
     }
+    let units = width as u128 * 8;
+    // Round up so any gas usage is visible.
+    let filled =
+        (u128::from(gas_used.min(gas_limit)) * units).div_ceil(u128::from(gas_limit)) as usize;
+    let target =
+        gas_target.map(|t| (u128::from(t.min(gas_limit)) * units / u128::from(gas_limit)) as usize);
 
-    let bar_units = bar_chars * 8;
-    let gas_target = gas_limit / elasticity;
-    let target_char = ((gas_target as f64 / gas_limit as f64) * bar_chars as f64).round() as usize;
-
-    let filled_units = ((gas_used as f64 / gas_limit as f64) * bar_units as f64).ceil() as usize;
-    let filled_units = filled_units.min(bar_units);
-
-    let target_units = target_char * 8;
-    let excess_chars = bar_chars.saturating_sub(target_char).max(1);
-
-    let excess_color = |char_idx: usize| -> Color {
-        let t = (char_idx - target_char) as f64 / excess_chars as f64;
-        Format::lerp_rgb(GAS_COLOR_WARM, GAS_COLOR_HOT, t.clamp(0.0, 1.0))
-    };
-
-    let mut spans = Vec::new();
-    let mut current_units = 0;
-
-    for char_idx in 0..bar_chars {
-        let char_end_units = (char_idx + 1) * 8;
-
-        if char_idx == target_char {
-            if filled_units <= target_units {
-                spans.push(Span::styled("▏", Style::default().fg(COLOR_TARGET)));
+    let spans: Vec<Span<'static>> = (0..width)
+        .map(|i| {
+            let cell_units = filled.saturating_sub(i * 8).min(8);
+            if cell_units > 0 {
+                let cell_end = i * 8 + cell_units;
+                let color = match target {
+                    Some(t) if cell_end > t => {
+                        let excess = (cell_end - t) as f64 / (units as usize - t).max(1) as f64;
+                        Format::lerp_rgb(GAS_COLOR_WARM, GAS_COLOR_HOT, excess.clamp(0.0, 1.0))
+                    }
+                    Some(t) => {
+                        let progress = cell_end as f64 / t.max(1) as f64;
+                        Format::lerp_rgb(GAS_COLOR_COOL, GAS_COLOR_BRIGHT, progress.clamp(0.0, 1.0))
+                    }
+                    None => COLOR_GAS_FILL,
+                };
+                let glyph = if cell_units == 8 { "█" } else { EIGHTH_BLOCKS[cell_units - 1] };
+                Span::styled(glyph, Style::default().fg(color))
+            } else if target.is_some_and(|t| t / 8 == i) {
+                Span::styled("│", Style::default().fg(COLOR_GAS_TARGET))
             } else {
-                let over_units = filled_units.saturating_sub(target_units).min(8);
-                let color = excess_color(char_idx);
-                if over_units >= 8 {
-                    spans.push(Span::styled("█", Style::default().fg(color)));
-                } else {
-                    let opacity = over_units as f64 / 8.0;
-                    let dimmed = dim_color(color, opacity);
-                    spans.push(Span::styled(
-                        EIGHTH_BLOCKS[over_units - 1].to_string(),
-                        Style::default().fg(dimmed),
-                    ));
-                }
+                Span::styled("·", Style::default().fg(Color::DarkGray))
             }
-        } else if current_units >= filled_units {
-            spans.push(Span::raw(" "));
-        } else if char_end_units <= filled_units {
-            let fill_color =
-                if char_idx < target_char { COLOR_GAS_FILL } else { excess_color(char_idx) };
-            spans.push(Span::styled("█", Style::default().fg(fill_color)));
-        } else {
-            let units_in_char = filled_units - current_units;
-            let opacity = units_in_char as f64 / 8.0;
-            let fill_color =
-                if char_idx < target_char { COLOR_GAS_FILL } else { excess_color(char_idx) };
-            let dimmed = dim_color(fill_color, opacity);
-            spans.push(Span::styled(
-                EIGHTH_BLOCKS[units_in_char - 1].to_string(),
-                Style::default().fg(dimmed),
-            ));
-        }
-
-        current_units = char_end_units;
-    }
-
+        })
+        .collect();
     Line::from(spans)
+}
+
+/// Returns how many rows a table must build to show its selection: the selected
+/// row plus one screen. Building only these keeps redraws cheap when the
+/// backing list holds thousands of blocks.
+pub fn table_rows_to_build(table_state: &TableState, visible_rows: u16) -> usize {
+    table_state.selected().unwrap_or(0).saturating_add(usize::from(visible_rows))
 }
 
 /// Parameters for rendering the L1 blocks table.
@@ -102,7 +96,7 @@ pub struct L1BlocksTableParams<'a, I: Iterator<Item = &'a L1Block>> {
     /// Title displayed in the panel border.
     pub title: &'a str,
     /// Current L1 connection mode indicator.
-    pub connection_mode: Option<L1ConnectionMode>,
+    pub connection_mode: Option<ConnectionMode>,
 }
 
 /// Renders the L1 blocks table panel.
@@ -116,11 +110,7 @@ pub fn render_l1_blocks_table<'a>(
     let border_color = if is_active { Color::Rgb(255, 100, 100) } else { Color::Red };
 
     let filter_label = filter.label();
-    let mode_label = match connection_mode {
-        Some(L1ConnectionMode::WebSocket) => " WS",
-        Some(L1ConnectionMode::Polling) => " Poll",
-        None => "",
-    };
+    let mode_label = connection_mode.map_or("", ConnectionMode::title_suffix);
     let block = Block::default()
         .title(format!(" {title} [{filter_label}]{mode_label} "))
         .borders(Borders::ALL)
@@ -250,16 +240,23 @@ pub fn render_da_backlog_bar(
     }
 
     let total_backlog = tracker.da_backlog_bytes;
+    let drawn_bytes: u64 = backlog_blocks.iter().map(|c| c.da_bytes).sum();
+    // Place each block by cumulative bytes so hundreds of sub-second blocks keep
+    // their true proportions instead of each claiming at least one cell.
+    let cells_for = |bytes: u64| {
+        (u128::from(bytes) * bar_width as u128).checked_div(u128::from(drawn_bytes)).unwrap_or(0)
+            as usize
+    };
     let mut spans: Vec<Span<'_>> = Vec::new();
     let mut chars_used = 0usize;
+    let mut cumulative_bytes = 0u64;
 
     for contrib in backlog_blocks.iter().rev() {
         let color = Format::block_color(contrib.block_number);
         let is_highlighted = highlighted_block == Some(contrib.block_number);
 
-        let proportion = contrib.da_bytes as f64 / total_backlog as f64;
-        let char_count = ((proportion * bar_width as f64).round() as usize).max(1);
-        let char_count = char_count.min(bar_width - chars_used);
+        cumulative_bytes += contrib.da_bytes;
+        let char_count = cells_for(cumulative_bytes).min(bar_width).saturating_sub(chars_used);
 
         if char_count > 0 {
             let style = if is_highlighted {
@@ -295,137 +292,61 @@ pub fn render_da_backlog_bar(
     f.render_widget(para, inner);
 }
 
-/// Renders a horizontal bar showing aggregate gas usage across recent blocks.
-pub fn render_gas_usage_bar(
-    f: &mut Frame<'_>,
-    area: Rect,
-    entries: &VecDeque<FlashblockEntry>,
-    elasticity: u64,
-    highlighted_block: Option<u64>,
-) {
-    let mut block_gas: Vec<(u64, u64)> = Vec::new();
-    for entry in entries {
-        if let Some(last) = block_gas.last_mut()
-            && last.0 == entry.block_number
-        {
-            last.1 = last.1.max(entry.gas_used);
-            continue;
-        }
-        block_gas.push((entry.block_number, entry.gas_used));
+#[cfg(test)]
+mod tests {
+    use ratatui::{style::Color, widgets::TableState};
+
+    use super::{COLOR_GAS_FILL, build_gas_bar, table_rows_to_build};
+
+    #[test]
+    fn table_builds_rows_through_one_screen_past_the_selection() {
+        assert_eq!(table_rows_to_build(&TableState::default(), 20), 20);
+        assert_eq!(table_rows_to_build(&TableState::default().with_selected(Some(500)), 20), 520);
     }
 
-    let n_label = block_gas.len();
-    let title_widget = Block::default()
-        .title(format!(" Gas Usage ({n_label} blocks) "))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
-
-    let inner = title_widget.inner(area);
-    f.render_widget(title_widget, area);
-
-    if inner.width < 10 || inner.height < 1 {
-        return;
+    fn bar_text(gas_used: u64, gas_target: Option<u64>) -> String {
+        build_gas_bar(gas_used, 1_000, gas_target, 10).to_string()
     }
 
-    let bar_width = inner.width.saturating_sub(12) as usize;
-
-    if block_gas.is_empty() {
-        let empty_bar = "░".repeat(bar_width);
-        let text = format!("{empty_bar} {:>5}", "0%");
-        let para = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
-        f.render_widget(para, inner);
-        return;
+    #[test]
+    fn gas_bar_fills_proportionally_to_gas_limit() {
+        assert_eq!(bar_text(0, None), "··········");
+        assert_eq!(bar_text(500, None), "█████·····");
+        assert_eq!(bar_text(1_000, None), "██████████");
+        // Gas beyond the limit is clamped and tiny usage still shows one cell.
+        assert_eq!(bar_text(5_000, None), "██████████");
+        assert_eq!(bar_text(1, None), "▏·········");
+        // Each cell resolves eighths: 530/1000 of 80 units is 43 units.
+        assert_eq!(bar_text(530, None), "█████▍····");
     }
 
-    let n_blocks = block_gas.len() as u64;
-    let gas_limit = entries.front().map(|e| e.gas_limit).unwrap_or(0);
-    let per_block_target = if elasticity > 0 && gas_limit > 0 { gas_limit / elasticity } else { 0 };
-    let total_target = per_block_target * n_blocks;
-    let total_limit = gas_limit * n_blocks;
-    let total_gas: u64 = block_gas.iter().map(|(_, g)| *g).sum();
-
-    let half = bar_width / 2;
-    let target_char = half;
-
-    let gas_to_chars = |gas: u64| -> f64 {
-        if total_target == 0 {
-            return 0.0;
-        }
-        let g = gas as f64;
-        let t = total_target as f64;
-        let l = total_limit as f64;
-        if g <= t {
-            (g / t) * half as f64
-        } else {
-            half as f64 + ((g - t) / (l - t)) * (bar_width - half) as f64
-        }
-    };
-
-    let mut spans: Vec<Span<'_>> = Vec::new();
-    let mut chars_used = 0usize;
-    let mut cumulative_gas = 0u64;
-
-    for &(block_number, gas_used) in block_gas.iter().rev() {
-        if chars_used >= bar_width {
-            break;
-        }
-
-        let color = Format::block_color(block_number);
-        let is_highlighted = highlighted_block == Some(block_number);
-
-        let pos_before = gas_to_chars(cumulative_gas).round() as usize;
-        cumulative_gas += gas_used;
-        let pos_after = gas_to_chars(cumulative_gas).round() as usize;
-        let char_count = pos_after.saturating_sub(pos_before).max(1).min(bar_width - chars_used);
-
-        if char_count > 0 {
-            let style = if is_highlighted {
-                Style::default().fg(Color::White).bg(color)
-            } else {
-                Style::default().fg(color)
-            };
-            let glyph = if is_highlighted { "⣿" } else { "█" };
-
-            if target_char > chars_used && target_char < chars_used + char_count {
-                let before = target_char - chars_used;
-                let after = char_count - before - 1;
-                if before > 0 {
-                    spans.push(Span::styled(glyph.repeat(before), style));
-                }
-                spans.push(Span::styled("│", Style::default().fg(COLOR_TARGET).bg(color)));
-                if after > 0 {
-                    spans.push(Span::styled(glyph.repeat(after), style));
-                }
-            } else {
-                spans.push(Span::styled(glyph.repeat(char_count), style));
-            }
-            chars_used += char_count;
-        }
+    #[test]
+    fn gas_bar_marks_target_until_filled_past_it() {
+        assert_eq!(bar_text(100, Some(500)), "█····│····");
+        assert_eq!(bar_text(800, Some(500)), "████████··");
     }
 
-    while chars_used < bar_width {
-        if chars_used == target_char {
-            spans.push(Span::styled("│", Style::default().fg(COLOR_TARGET)));
-        } else {
-            spans.push(Span::styled("░", Style::default().fg(Color::DarkGray)));
-        }
-        chars_used += 1;
+    #[test]
+    fn gas_bar_grades_cool_to_bright_below_target_and_warm_to_hot_above() {
+        let bar = build_gas_bar(1_000, 1_000, Some(500), 10);
+        let color = |cell: usize| bar.spans[cell].style.fg;
+
+        // Below target: the first cell is 20% of the way to bright; the target cell is bright.
+        assert_eq!(color(0), Some(Color::Rgb(56, 112, 211)));
+        assert_eq!(color(4), Some(Color::Rgb(120, 200, 255)));
+        // One cell past target is 20% of the way from warm to hot; the last cell is hot.
+        assert_eq!(color(5), Some(Color::Rgb(255, 172, 76)));
+        assert_eq!(color(9), Some(Color::Rgb(255, 60, 60)));
     }
 
-    let usage_ratio = if total_target > 0 { total_gas as f64 / total_target as f64 } else { 0.0 };
-    spans.push(Span::styled(
-        format!(" {:>5.0}%", usage_ratio * 100.0),
-        Style::default().fg(Format::target_usage_color(usage_ratio)).add_modifier(Modifier::BOLD),
-    ));
+    #[test]
+    fn gas_bar_without_target_uses_a_single_fill() {
+        let bar = build_gas_bar(1_000, 1_000, None, 10);
+        assert!(bar.spans.iter().all(|span| span.style.fg == Some(COLOR_GAS_FILL)));
+    }
 
-    let line = Line::from(spans);
-    let para = Paragraph::new(line);
-    f.render_widget(para, inner);
-}
-
-const fn dim_color(color: Color, opacity: f64) -> Color {
-    let Color::Rgb(r, g, b) = color else {
-        return color;
-    };
-    Color::Rgb((r as f64 * opacity) as u8, (g as f64 * opacity) as u8, (b as f64 * opacity) as u8)
+    #[test]
+    fn gas_bar_without_gas_limit_is_a_placeholder() {
+        assert_eq!(build_gas_bar(10, 0, Some(5), 10).to_string(), "-");
+    }
 }

@@ -38,16 +38,14 @@ pub use parkable::{
 };
 
 mod metrics;
-pub use metrics::{BuilderMetrics, ValidityMetrics};
-
-mod deferrals;
-pub use deferrals::BlockDeferrals;
+pub use metrics::{
+    BuilderMetrics, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
+};
 
 mod resting;
 pub use resting::{
     FinishingRestingPredicates, HoldInterrupt, RESTING_UNSEEN_RETAINED_BLOCKS, RestingCarryOver,
-    RestingMember, RestingPredicateMode, RestingPredicateStore, RestingPredicates, RestingStats,
-    SharedRestingPredicates,
+    RestingMember, RestingPredicateStore, RestingPredicates, RestingStats, SharedRestingPredicates,
 };
 
 mod inclusion;
@@ -59,15 +57,11 @@ pub use predicate_loads::{PredicateLoadTracker, PredicateReadRecorder};
 mod traits;
 pub use traits::*;
 mod types;
-pub use types::BasePayloadTypes;
-
-mod validity;
-#[cfg(test)]
-pub use validity::test_utils;
-pub use validity::{
+pub use base_execution_txpool::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkedPredicateIndex, StateChangeEffects,
     ValidityPredicateEvaluation, ValidityPredicateKey,
 };
+pub use types::BasePayloadTypes;
 
 pub mod validator;
 pub use validator::BaseExecutionPayloadValidator;

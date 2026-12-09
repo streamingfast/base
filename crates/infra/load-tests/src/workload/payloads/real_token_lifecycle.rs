@@ -356,7 +356,6 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
     .await?;
     pb_allowance.finish_and_clear();
 
-    ctx.outputs.needs_sender_refresh = true;
     ctx.outputs.real_tokens_prepared = true;
 
     info!(accounts = total_accounts, setup_transactions = sent_total, "real-token setup complete");
@@ -580,7 +579,8 @@ fn encode_weth_withdraw(amount: U256) -> Bytes {
     Bytes::from(withdrawCall { wad: amount }.abi_encode())
 }
 
-fn encode_erc20_approve(spender: Address, amount: U256) -> Bytes {
+/// Encodes an ERC20 approval for setup or a native batched swap.
+pub fn encode_erc20_approve(spender: Address, amount: U256) -> Bytes {
     sol! {
         function approve(address spender, uint256 amount) external returns (bool);
     }

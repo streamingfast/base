@@ -6,15 +6,13 @@
 //! Sealing on the execution layer's frozen-payload hint gossips block B early enough for the
 //! same searcher to land in block B+1.
 //!
-//! The execution node is launched as `base sequencer` launches it with the Denim payload-builder
-//! cutover, and drives the production engine and sequencer actors over the Engine API's IPC
-//! endpoint at wall-clock cadence. L1 derivation, conductor, and P2P are not started: the test
-//! reads the payloads the sequencer hands to gossip, and models the network between sequencer
-//! and searcher as a fixed delay.
+//! The execution node is launched as `base sequencer` launches it, and drives the production
+//! engine and sequencer actors over the in-process Engine API at wall-clock cadence. L1
+//! derivation, conductor, and P2P are not started: the test reads the payloads the sequencer
+//! hands to gossip, and models the network between sequencer and searcher as a fixed delay.
 
 use std::{
     collections::HashMap,
-    net::TcpListener,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,15 +29,14 @@ use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_engine::{ForkchoiceState, JwtSecret};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use base_builder_core::BuilderConfig;
-use base_builder_multiplex::MultiplexingServiceBuilder;
+use base_builder_core::{BuilderConfig, NativePayloadServiceBuilder};
 use base_common_consensus::BaseTxEnvelope;
 use base_common_genesis::{BaseUpgrade, ChainGenesis, RollupConfig, SystemConfig, UpgradeConfig};
 use base_common_network::{Base, BaseEngineApi};
 use base_common_rpc_types::BaseTransactionRequest;
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_consensus_derive::AttributesBuilder;
-use base_consensus_engine::{Engine, EngineState};
+use base_consensus_engine::{Engine, EngineEndpoint, EngineState, InMemoryTransport};
 use base_consensus_node::{
     ConductorClient, EngineActor, EngineConfig, EngineProcessor, NodeActor, NodeOperatingMode,
     PayloadBuilder, QueuedSequencerEngineClient, QueuedUnsafePayloadGossipClient,
@@ -231,11 +228,8 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
     let datadir = tempfile::tempdir()?;
     let mut network = NetworkArgs::default().with_unused_ports();
     network.discovery.disable_discovery = true;
-    let mut rpc = RpcServerArgs::default().with_unused_ports().with_http().with_auth_ipc();
+    let mut rpc = RpcServerArgs::default().with_unused_ports().with_http();
     rpc.http_api = Some("eth".parse()?);
-    rpc.auth_ipc_path = datadir.path().join("engine.ipc").to_string_lossy().into_owned();
-    let engine_url = Url::from_file_path(&rpc.auth_ipc_path)
-        .map_err(|()| eyre!("engine IPC path is not absolute"))?;
     let node_config = NodeConfig::new(Arc::clone(&chain_spec))
         .with_network(network)
         .with_rpc(rpc)
@@ -250,21 +244,17 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
             .with_geometry_max_size(Some(100 * 1024 * 1024)),
     )?;
     let runtime = Runtime::test();
-    // The cutover runs the Flashblocks builder beside the native one, and it binds this port.
-    let mut builder_config = BuilderConfig::default();
-    builder_config
-        .flashblocks_ws_addr
-        .set_port(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port());
     // The same payload service and runner handoff as `base sequencer`, so frozen-payload hints
     // reach the consensus layer through the production wiring.
-    let LaunchedBaseNode { handle, payload_ready } = BaseNodeRunner::new(RollupArgs::default())
-        .with_service_builder(
-            MultiplexingServiceBuilder::new(builder_config).with_cutover_enabled(true),
-        )
-        .launch(
-            NodeBuilder::new(node_config).with_database(db).with_launch_context(runtime.clone()),
-        )
-        .await?;
+    let LaunchedBaseNode { handle, auth_module, engine_api, payload_ready } =
+        BaseNodeRunner::new(RollupArgs::default())
+            .with_service_builder(NativePayloadServiceBuilder::new(BuilderConfig::default()))
+            .launch(
+                NodeBuilder::new(node_config)
+                    .with_database(db)
+                    .with_launch_context(runtime.clone()),
+            )
+            .await?;
     let http = handle.node.rpc_server_handle().http_local_addr().ok_or_eyre("HTTP RPC unbound")?;
     let rpc = RootProvider::new(RpcClient::builder().http(format!("http://{http}").parse()?));
 
@@ -313,8 +303,10 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
     let engine = Arc::new(
         EngineConfig {
             config: Arc::clone(&rollup_config),
-            l2_url: engine_url,
-            // Unused over IPC: socket permissions control access.
+            l2_endpoint: EngineEndpoint::InMemory {
+                transport: InMemoryTransport { module: auth_module },
+                engine_api,
+            },
             l2_jwt_secret: JwtSecret::random(),
             // The engine client constructs this provider lazily. L1-free sequencing never issues
             // an L1 request.
@@ -402,6 +394,7 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
         recovery_mode,
         rollup_config: Arc::clone(&rollup_config),
         seal_offset: DEFAULT_SEAL_OFFSET,
+        schedule_delay: Duration::ZERO,
         unsafe_payload_gossip_client: QueuedUnsafePayloadGossipClient::new(gossip_tx),
         sealer: None,
         pending_stop: None,

@@ -1,54 +1,24 @@
 //! Firehose tracing of EIP-8130 transactions (type `0x79`), run through the real Base executor
 //! and the Firehose wrapper on an Everest genesis.
 
-use alloy_eips::eip2718::Encodable2718;
 use alloy_genesis::{Genesis, GenesisAccount};
-use alloy_primitives::{Address, B256, Bytes, U256, address, aliases::U48, bytes, keccak256};
+use alloy_primitives::{Address, Bytes, U256, address, bytes};
 use alloy_signer::SignerSync;
-use alloy_sol_types::{SolValue, sol};
 use base_common_consensus::{
-    AccountChange, AccountChangeChannel, BaseTransactionSigned, BaseTxEnvelope, Call, ChangeType,
-    CreateEntry, Delegation, Eip8130Constants, Eip8130Contracts, Eip8130Signed, InitialActor,
-    Predeploys, SignedAccountChanges, SignedChange, TxEip8130,
+    AccountChange, BaseTransactionSigned, BaseTxEnvelope, Call, Delegation, Predeploys, TxBase,
+    TxBaseConstants, TxBaseSigned,
 };
-use base_execution_eip8130::{
-    AccountChangeApplier, ConfigChangeAuthorizer, Eip8130GasSchedule, IntrinsicGas,
-    IntrinsicGasInput,
-};
+use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 use base_firehose_tests::{BlockInvariants, TraceContext, run_block};
 use base_test_utils::{Account, build_test_genesis_everest};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use firehose_tracer::pb::sf::ethereum::r#type::v2::{
-    self as pbeth, TransactionTrace, account_abstraction_account_change::Change,
-    account_abstraction_config_change::Channel, account_abstraction_keystore_change,
-    balance_change::Reason,
+    self as pbeth, TransactionTrace, balance_change::Reason,
 };
-use p256::ecdsa::{
-    Signature as P256Signature, SigningKey as P256SigningKey, signature::hazmat::PrehashSigner,
-};
-use sha2::{Digest, Sha256};
 
 /// Contract whose code is `PUSH1 0 PUSH1 0 REVERT`.
 const REVERTER: Address = address!("0x00000000000000000000000000000000000ad0ad");
 const NONCE_MANAGER: Address = address!("0x813000000000000000000000000000000000aa01");
 const BENEFICIARY: Address = address!("0x4200000000000000000000000000000000000011");
-
-sol! {
-    struct ActorConfigAbi {
-        address authenticator;
-        uint48 expiry;
-        uint16 scope;
-    }
-
-    struct WebAuthnAuth {
-        bytes32 r;
-        bytes32 s;
-        uint256 challengeIndex;
-        uint256 typeIndex;
-        bytes authenticatorData;
-        string clientDataJSON;
-    }
-}
 
 fn genesis() -> Genesis {
     let mut genesis = build_test_genesis_everest();
@@ -74,8 +44,8 @@ fn call(to: Address, value: u64) -> Call {
     Call { to, value: U256::from(value), data: Bytes::new() }
 }
 
-const fn unsigned(chain_id: u64, calls: Vec<Vec<Call>>) -> TxEip8130 {
-    TxEip8130 {
+const fn unsigned(chain_id: u64, calls: Vec<Vec<Call>>) -> TxBase {
+    TxBase {
         chain_id,
         sender: None,
         nonce_key: U256::ZERO,
@@ -93,7 +63,7 @@ const fn unsigned(chain_id: u64, calls: Vec<Vec<Call>>) -> TxEip8130 {
 }
 
 /// Signs `tx` as Alice, paying for herself unless `payer` is set.
-fn sign(tx: TxEip8130, payer: Option<Account>) -> BaseTransactionSigned {
+fn sign(tx: TxBase, payer: Option<Account>) -> BaseTransactionSigned {
     let alice = Account::Alice;
     let sender_auth: Bytes = alice
         .signer()
@@ -105,57 +75,11 @@ fn sign(tx: TxEip8130, payer: Option<Account>) -> BaseTransactionSigned {
     let payer_auth: Bytes = payer.map_or_else(Bytes::new, |payer| {
         let signature =
             payer.signer().sign_hash_sync(&tx.payer_signature_hash(alice.address())).expect("sign");
-        [Eip8130Constants::K1_AUTHENTICATOR.as_slice(), signature.as_bytes().as_slice()]
+        [TxBaseConstants::K1_AUTHENTICATOR.as_slice(), signature.as_bytes().as_slice()]
             .concat()
             .into()
     });
-    Eip8130Signed::new(tx, sender_auth, payer_auth).into()
-}
-
-/// An Everest genesis that also activates Zenith, the Keystore, with `funded` holding 1 ether.
-fn keystore_genesis(funded: &[Address]) -> Genesis {
-    let mut genesis = genesis();
-    let base = genesis.config.extra_fields.get_mut("base").expect("base upgrades");
-    base["zenith"] = 0.into();
-    for address in funded {
-        genesis.alloc.insert(
-            *address,
-            GenesisAccount { balance: U256::from(10).pow(U256::from(18)), ..Default::default() },
-        );
-    }
-    genesis
-}
-
-/// The k1 actor id of `address`: the address right-aligned in a word.
-fn k1_actor_id(address: Address) -> B256 {
-    address.into_word()
-}
-
-/// `abi.encode(actorId, ActorConfig, policyData)` authorizing `actor_id` as an unrestricted admin
-/// with no expiry and no policy.
-fn authorize_payload(actor_id: B256, authenticator: Address) -> Vec<u8> {
-    (actor_id, ActorConfigAbi { authenticator, expiry: U48::ZERO, scope: 0 }, Bytes::new())
-        .abi_encode_params()
-}
-
-/// A batch of `changes` for Alice's account at sequence 0 of `channel`, signed with her key.
-fn alice_batch(
-    genesis: &Genesis,
-    channel: AccountChangeChannel,
-    changes: Vec<SignedChange>,
-) -> SignedAccountChanges {
-    let alice = Account::Alice;
-    let mut batch = SignedAccountChanges { channel, sequence: 0, changes, signature: Bytes::new() };
-    let digest =
-        ConfigChangeAuthorizer::changes_digest(alice.address(), genesis.config.chain_id, &batch);
-    let signature = alice.signer().sign_hash_sync(&digest).expect("sign");
-    batch.signature = auth_blob(Eip8130Constants::K1_AUTHENTICATOR, &signature.as_bytes());
-    batch
-}
-
-/// `authenticator || data`.
-fn auth_blob(authenticator: Address, data: &[u8]) -> Bytes {
-    [authenticator.as_slice(), data].concat().into()
+    TxBaseSigned::new(tx, sender_auth, payer_auth).into()
 }
 
 fn run(tx: BaseTransactionSigned) -> TransactionTrace {
@@ -301,121 +225,10 @@ fn delegation_is_a_code_change_on_the_root_call() {
 }
 
 #[test]
-fn keystore_create_records_the_entry_and_the_new_account_code() {
-    let alice = Account::Alice;
-    let initial_actors =
-        vec![InitialActor::owner(k1_actor_id(alice.address()), Eip8130Constants::K1_AUTHENTICATOR)];
-    let entry = CreateEntry {
-        user_salt: B256::repeat_byte(0x5a),
-        code: bytes!("6000"),
-        initial_actors: initial_actors.clone(),
-    };
-    let account =
-        AccountChangeApplier::compute_address(entry.user_salt, &entry.code, &initial_actors)
-            .expect("address derivation");
-    let genesis = keystore_genesis(&[account]);
-
-    let mut tx = unsigned(genesis.config.chain_id, vec![vec![call(Account::Bob.address(), 1)]]);
-    tx.sender = Some(account);
-    tx.account_changes = vec![AccountChange::Create(entry.clone())];
-    let signature = alice.signer().sign_hash_sync(&tx.sender_signature_hash()).expect("sign");
-    let sender_auth = auth_blob(Eip8130Constants::K1_AUTHENTICATOR, &signature.as_bytes());
-    let trx = run_on(&genesis, Eip8130Signed::new(tx, sender_auth, Bytes::new()).into());
-
-    assert_eq!(pbeth::TransactionTraceStatus::Succeeded as i32, trx.status);
-    assert_eq!(account.as_slice(), trx.from.as_slice());
-    let input = trx.account_abstraction_trx_input.as_ref().expect("account_abstraction_trx_input");
-    assert!(input.sender_auth.is_empty(), "a k1 signature is in v, r and s");
-    assert_eq!(signature.r().to_be_bytes::<32>().to_vec(), trx.r);
-
-    let Some(Change::Create(create)) = &input.account_changes[0].change else {
-        panic!("expected a create entry, got {:?}", input.account_changes);
-    };
-    assert_eq!(entry.user_salt.to_vec(), create.user_salt);
-    assert_eq!(entry.code.to_vec(), create.code);
-    assert_eq!(1, create.initial_actors.len());
-    assert_eq!(k1_actor_id(alice.address()).to_vec(), create.initial_actors[0].actor_id);
-    assert_eq!(Eip8130Constants::K1_AUTHENTICATOR.to_vec(), create.initial_actors[0].authenticator);
-
-    let root = &trx.calls[0];
-    let code_change = root
-        .code_changes
-        .iter()
-        .find(|change| change.address == account.to_vec())
-        .expect("the created account's code is recorded on the root call");
-    assert_eq!(entry.code.to_vec(), code_change.new_code);
-    assert!(
-        root.storage_changes
-            .iter()
-            .any(|change| change.address == Eip8130Contracts::ACCOUNT_CONFIG.to_vec()),
-        "the initial actors are Keystore storage writes"
-    );
-    assert!(
-        root.logs.iter().any(|log| log.address == Eip8130Contracts::ACCOUNT_CONFIG.to_vec()),
-        "the Keystore logs are on the root call"
-    );
-}
-
-#[test]
-fn keystore_config_change_authorizes_the_p256_actor_that_signs() {
-    let genesis = keystore_genesis(&[]);
-    let alice = Account::Alice;
-    let p256_key = P256SigningKey::from_slice(&[0x77; 32]).expect("p256 key");
-    let point = p256_key.verifying_key().to_encoded_point(false);
-    let p256_actor_id = keccak256(&point.as_bytes()[1..]);
-
-    let payload = authorize_payload(p256_actor_id, Eip8130Contracts::P256_AUTHENTICATOR);
-    let batch = alice_batch(
-        &genesis,
-        AccountChangeChannel::Multichain,
-        vec![SignedChange {
-            change_type: ChangeType::AuthorizeActor,
-            payload: payload.clone().into(),
-        }],
-    );
-
-    let mut tx = unsigned(genesis.config.chain_id, vec![vec![call(Account::Bob.address(), 1)]]);
-    tx.sender = Some(alice.address());
-    tx.account_changes = vec![AccountChange::ConfigChange(batch.clone())];
-    let hash = tx.sender_signature_hash();
-    let signature: P256Signature = p256_key.sign_prehash(hash.as_slice()).expect("sign");
-    let signature = signature.normalize_s().unwrap_or(signature);
-    let data = [&signature.to_bytes()[..], &point.as_bytes()[1..], &[0]].concat();
-    let sender_auth = auth_blob(Eip8130Contracts::P256_AUTHENTICATOR, &data);
-    let trx = run_on(&genesis, Eip8130Signed::new(tx, sender_auth.clone(), Bytes::new()).into());
-
-    assert_eq!(pbeth::TransactionTraceStatus::Succeeded as i32, trx.status);
-    let input = trx.account_abstraction_trx_input.as_ref().expect("account_abstraction_trx_input");
-    assert_eq!(sender_auth.to_vec(), input.sender_auth);
-    assert!(trx.v.is_empty() && trx.r.is_empty() && trx.s.is_empty(), "no k1 signature");
-
-    let Some(Change::ConfigChange(change)) = &input.account_changes[0].change else {
-        panic!("expected a config change entry, got {:?}", input.account_changes);
-    };
-    assert_eq!(Channel::Multichain as i32, change.channel);
-    assert_eq!(0, change.sequence);
-    assert_eq!(batch.signature.to_vec(), change.auth);
-    assert_eq!(1, change.changes.len());
-    assert_eq!(
-        account_abstraction_keystore_change::Type::AuthorizeActor as i32,
-        change.changes[0].r#type
-    );
-    assert_eq!(payload, change.changes[0].payload);
-
-    assert!(
-        trx.calls[0]
-            .logs
-            .iter()
-            .any(|log| log.address == Eip8130Contracts::ACCOUNT_CONFIG.to_vec()),
-        "the ActorAuthorized log is on the root call"
-    );
-}
-
-#[test]
 fn open_payer_signature_that_does_not_recover_rejects_the_block() {
     let genesis = genesis();
     let mut tx = unsigned(genesis.config.chain_id, vec![vec![call(Account::Bob.address(), 1)]]);
-    tx.payer = Some(Eip8130Constants::OPEN_PAYER);
+    tx.payer = Some(TxBaseConstants::OPEN_PAYER);
     let sender_auth: Bytes = Account::Alice
         .signer()
         .sign_hash_sync(&tx.sender_signature_hash())
@@ -425,7 +238,7 @@ fn open_payer_signature_that_does_not_recover_rejects_the_block() {
         .into();
     // `v` must be 27 or 28, so this payer signature never recovers.
     let payer_auth = Bytes::from(vec![0x11; 65]);
-    let tx = Eip8130Signed::new(tx, sender_auth, payer_auth).into();
+    let tx = TxBaseSigned::new(tx, sender_auth, payer_auth).into();
 
     let result = run_block(&genesis, &context(&genesis), vec![tx]);
     assert!(result.is_err(), "the block is rejected instead of traced");
@@ -475,7 +288,7 @@ fn nonce_free_transaction_records_its_replay_entry_and_no_nonce_change() {
     let genesis = genesis();
     let context = context(&genesis);
     let mut tx = unsigned(genesis.config.chain_id, vec![vec![call(Account::Bob.address(), 1)]]);
-    tx.nonce_key = Eip8130Constants::NONCE_KEY_MAX;
+    tx.nonce_key = TxBaseConstants::NONCE_KEY_MAX;
     tx.valid_before = context.timestamp + 10;
     let trx = run_in(&genesis, &context, sign(tx, None));
 
@@ -518,18 +331,13 @@ fn call_refused_for_lack_of_new_account_gas_is_left_unlinked() {
 
     // One gas short of the new-account charge once the sender-intrinsic gas is paid, so the
     // protocol refuses the call before it runs.
-    let shortfall = Eip8130GasSchedule::NEW_ACCOUNT_COST - 1;
+    let shortfall = TxBaseGasSchedule::NEW_ACCOUNT_COST - 1;
     let mut gas_limit = shortfall;
     for _ in 0..8 {
         tx.gas_limit = gas_limit;
         let signed = sign(tx.clone(), None);
-        let BaseTxEnvelope::Eip8130(envelope) = &signed else { panic!("an EIP-8130 envelope") };
-        let intrinsic = IntrinsicGas::compute(
-            envelope,
-            &signed.encoded_2718(),
-            &IntrinsicGasInput::new(alice.address(), true),
-        )
-        .expect("intrinsic gas");
+        let BaseTxEnvelope::Base(envelope) = &signed else { panic!("a Base transaction envelope") };
+        let intrinsic = IntrinsicGas::compute(envelope, alice.address());
         let next = intrinsic.sender_intrinsic() + shortfall;
         if next == gas_limit {
             break;
@@ -547,110 +355,4 @@ fn call_refused_for_lack_of_new_account_gas_is_left_unlinked() {
 
 fn big(value: &Option<pbeth::BigInt>) -> U256 {
     value.as_ref().map_or(U256::ZERO, |value| U256::from_be_slice(&value.bytes))
-}
-
-#[test]
-fn keystore_local_batch_authorizes_then_revokes_an_actor() {
-    let genesis = keystore_genesis(&[]);
-    let alice = Account::Alice;
-    let actor_id = B256::repeat_byte(0x5c);
-    let revoke_payload = actor_id.abi_encode();
-    let batch = alice_batch(
-        &genesis,
-        AccountChangeChannel::Local,
-        vec![
-            SignedChange {
-                change_type: ChangeType::AuthorizeActor,
-                payload: authorize_payload(actor_id, Eip8130Contracts::P256_AUTHENTICATOR).into(),
-            },
-            SignedChange {
-                change_type: ChangeType::RevokeActor,
-                payload: revoke_payload.clone().into(),
-            },
-        ],
-    );
-
-    let mut tx = unsigned(genesis.config.chain_id, vec![vec![call(Account::Bob.address(), 1)]]);
-    tx.sender = Some(alice.address());
-    tx.account_changes = vec![AccountChange::ConfigChange(batch)];
-    let signature = alice.signer().sign_hash_sync(&tx.sender_signature_hash()).expect("sign");
-    let sender_auth = auth_blob(Eip8130Constants::K1_AUTHENTICATOR, &signature.as_bytes());
-    let trx = run_on(&genesis, Eip8130Signed::new(tx, sender_auth, Bytes::new()).into());
-
-    assert_eq!(pbeth::TransactionTraceStatus::Succeeded as i32, trx.status);
-    let input = trx.account_abstraction_trx_input.as_ref().expect("account_abstraction_trx_input");
-    let Some(Change::ConfigChange(change)) = &input.account_changes[0].change else {
-        panic!("expected a config change entry, got {:?}", input.account_changes);
-    };
-    assert_eq!(Channel::Local as i32, change.channel);
-    let types: Vec<i32> = change.changes.iter().map(|change| change.r#type).collect();
-    assert_eq!(
-        vec![
-            account_abstraction_keystore_change::Type::AuthorizeActor as i32,
-            account_abstraction_keystore_change::Type::RevokeActor as i32,
-        ],
-        types
-    );
-    assert_eq!(revoke_payload, change.changes[1].payload);
-
-    let keystore_logs = trx.calls[0]
-        .logs
-        .iter()
-        .filter(|log| log.address == Eip8130Contracts::ACCOUNT_CONFIG.to_vec())
-        .count();
-    assert_eq!(2, keystore_logs, "the ActorAuthorized and ActorRevoked logs are on the root call");
-}
-
-#[test]
-fn keystore_webauthn_sender_auth_is_recorded_as_signed() {
-    let genesis = keystore_genesis(&[]);
-    let alice = Account::Alice;
-    let key = P256SigningKey::from_slice(&[0x78; 32]).expect("p256 key");
-    let point = key.verifying_key().to_encoded_point(false);
-    let (x, y) =
-        (B256::from_slice(&point.as_bytes()[1..33]), B256::from_slice(&point.as_bytes()[33..]));
-    let actor_id = keccak256([x.as_slice(), y.as_slice()].concat());
-    let batch = alice_batch(
-        &genesis,
-        AccountChangeChannel::Multichain,
-        vec![SignedChange {
-            change_type: ChangeType::AuthorizeActor,
-            payload: authorize_payload(actor_id, Eip8130Contracts::WEBAUTHN_AUTHENTICATOR).into(),
-        }],
-    );
-
-    let mut tx = unsigned(genesis.config.chain_id, vec![vec![call(Account::Bob.address(), 1)]]);
-    tx.sender = Some(alice.address());
-    tx.account_changes = vec![AccountChange::ConfigChange(batch)];
-
-    // An OpenZeppelin-layout WebAuthn assertion over the sender signature hash.
-    let challenge = URL_SAFE_NO_PAD.encode(tx.sender_signature_hash().as_slice());
-    let client_json = format!(
-        "{{\"type\":\"webauthn.get\",\"challenge\":\"{challenge}\",\"origin\":\"https://base.org\"}}"
-    );
-    let mut authenticator_data = vec![0xaa; 32];
-    authenticator_data.push(0x01); // user present
-    authenticator_data.extend_from_slice(&[0, 0, 0, 1]);
-    let signed_digest = Sha256::new()
-        .chain_update(&authenticator_data)
-        .chain_update(Sha256::digest(client_json.as_bytes()))
-        .finalize();
-    let signature: P256Signature = key.sign_prehash(&signed_digest).expect("sign");
-    let signature = signature.normalize_s().unwrap_or(signature);
-    let assertion = WebAuthnAuth {
-        r: B256::from_slice(&signature.to_bytes()[..32]),
-        s: B256::from_slice(&signature.to_bytes()[32..]),
-        challengeIndex: U256::from(client_json.find("\"challenge\":\"").expect("challenge")),
-        typeIndex: U256::from(client_json.find("\"type\":\"webauthn.get\"").expect("type")),
-        authenticatorData: authenticator_data.into(),
-        clientDataJSON: client_json,
-    };
-    let data = (assertion, x, y).abi_encode_params();
-    let sender_auth = auth_blob(Eip8130Contracts::WEBAUTHN_AUTHENTICATOR, &data);
-    let trx = run_on(&genesis, Eip8130Signed::new(tx, sender_auth.clone(), Bytes::new()).into());
-
-    assert_eq!(pbeth::TransactionTraceStatus::Succeeded as i32, trx.status);
-    let input = trx.account_abstraction_trx_input.as_ref().expect("account_abstraction_trx_input");
-    assert_eq!(sender_auth.to_vec(), input.sender_auth);
-    assert!(trx.v.is_empty() && trx.r.is_empty() && trx.s.is_empty(), "no k1 signature");
 }

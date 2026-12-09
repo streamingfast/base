@@ -1,13 +1,13 @@
-//! Storage layout and constants for the EIP-8130 2D nonce manager precompile.
+//! Storage layout and constants for the Base transaction 2D nonce manager precompile.
 
 use alloy_primitives::{Address, B256, U256};
-use base_common_eip8130::NonceManagerSlots;
+use base_common_base_tx::NonceManagerSlots;
 use base_precompile_macros::contract;
 use base_precompile_storage::{BasePrecompileError, Handler, Mapping, Result};
 
 use crate::INonceManager;
 
-/// Persistent 2D nonce manager for EIP-8130 account-abstraction transactions.
+/// Persistent 2D nonce manager for Base transactions.
 ///
 /// Mirrors a Solidity contract with the layout:
 ///
@@ -46,8 +46,8 @@ pub struct NonceManagerStorage {
 impl NonceManagerStorage<'_> {
     /// 2D nonce manager precompile address.
     ///
-    /// Pinned to `NONCE_MANAGER_ADDRESS` from the EIP-8130 constant table
-    /// (`0x8130…aa01`, in the `0x8130…` / EIP-number namespace for EIP-8130
+    /// Pinned to `NONCE_MANAGER_ADDRESS` from the EIP-8430 constant table
+    /// (`0x8130…aa01`, in the `0x8130…` namespace of the Base transaction
     /// system precompiles). Sourced from the engine-neutral [`NonceManagerSlots`]
     /// so the precompile and the revm/EVM2 engines share one address.
     pub const ADDRESS: Address = NonceManagerSlots::ADDRESS;
@@ -68,28 +68,44 @@ impl NonceManagerStorage<'_> {
         NonceManagerSlots::EXPIRING_NONCE_SEEN_BASE_SLOT;
 
     /// Fixed capacity of the nonce-free `replay_id` ring buffer
-    /// (`REPLAY_BUFFER_CAPACITY` in the EIP-8130 constant table).
+    /// (`REPLAY_BUFFER_CAPACITY` in the Base transaction constant table).
     ///
     /// A consensus chain parameter: identical for every node on the chain, not a
-    /// per-node choice. Sized together with [`Self::NONCE_FREE_EXPIRY_WINDOW`] so
-    /// that `peak accepted nonce-free throughput × NONCE_FREE_EXPIRY_WINDOW` stays
-    /// within capacity (~10k TPS for ~30s), so that by the time the write pointer
-    /// wraps back to a slot, the entry it holds has expired and can be reclaimed.
-    pub const REPLAY_BUFFER_CAPACITY: u32 = 300_000;
+    /// per-node choice. An entry recorded at block time `t` expires by
+    /// `t + NONCE_FREE_EXPIRY_WINDOW`, so the slot the write pointer reaches is
+    /// reclaimable as long as no more than this many nonce-free transactions are
+    /// included within one window.
+    ///
+    /// The cheapest nonce-free transaction costs at least 30,100 gas
+    /// (`AA_BASE_COST` 12,000, `NONCE_FREE_COST` 13,000, k1 sender auth 5,100).
+    /// The buffer is sized for blocks of up to 600M gas every 2 s (equivalently
+    /// 60M gas per 200 ms Denim block, since Denim scales the gas limit down
+    /// with the block interval): 300M gas/s, or about 9,970 nonce-free
+    /// transactions per second. Over the 30 s window that is at most 299,010
+    /// live entries, within the 340,000 capacity. Sustained nonce-free
+    /// throughput above that fails with [`INonceManager::ExpiringNonceSetFull`]
+    /// rather than admitting a replay.
+    /// `replay_buffer_covers_peak_nonce_free_throughput` pins this sizing.
+    pub const REPLAY_BUFFER_CAPACITY: u32 = 340_000;
 
     /// Maximum validity-window span accepted for a nonce-free transaction, in
-    /// **milliseconds** (`NONCE_FREE_EXPIRY_WINDOW` in the EIP-8130 constant
+    /// **milliseconds** (`NONCE_FREE_EXPIRY_WINDOW` in the Base transaction constant
     /// table).
     ///
     /// A consensus chain parameter (not a per-node choice), sized together with
     /// [`Self::REPLAY_BUFFER_CAPACITY`]. A transaction's `valid_before` (Unix
-    /// milliseconds) must fall in `(now, now + this]`, where `now` is
-    /// `block.timestamp * 1000`. 30,000 ms == 30 s, so the buffer sizing below is
-    /// unchanged by the seconds→milliseconds move.
+    /// milliseconds) must fall in `(now_ms, now_ms + this]`, where `now_ms` is the
+    /// including block's millisecond timestamp.
+    ///
+    /// This is the consensus bound only. Mempools may admit nonce-free
+    /// transactions against a tighter window, and must never use a wider one.
     pub const NONCE_FREE_EXPIRY_WINDOW: u64 = 30_000;
 
     /// Nonce key reserved for the protocol nonce, which is held in account state.
     const PROTOCOL_NONCE_KEY: U256 = NonceManagerSlots::PROTOCOL_NONCE_KEY;
+
+    /// Nonce key for nonce-free mode, which has no sequence.
+    const NONCE_FREE_KEY: U256 = NonceManagerSlots::NONCE_FREE_KEY;
 
     /// Returns the current 2D nonce for `account` at `nonce_key`.
     ///
@@ -127,62 +143,50 @@ impl NonceManagerStorage<'_> {
     }
 
     /// Increments the 2D nonce for `account` at `nonce_key`, returning the new
-    /// value and emitting [`INonceManager::NonceIncremented`]. The pre-write
-    /// value is loaded from storage inside this call, so the value written is
-    /// always `storage + 1` — callers cannot supply a stale `current`.
+    /// value. The pre-write value is loaded from storage inside this call, so
+    /// the value written is always `storage + 1` — callers cannot supply a
+    /// stale `current`.
     ///
-    /// Intended for the EIP-8130 execution layer; not reachable through ABI
-    /// dispatch.
+    /// Intended for the Base transaction execution layer; not reachable through ABI
+    /// dispatch. Emits no log: the increment is a protocol write.
     ///
     /// # Errors
-    /// - [`INonceManager::InvalidNonceKey`] — `nonce_key` is `0` (the protocol nonce).
+    /// - [`INonceManager::InvalidNonceKey`] — `nonce_key` is `0` (the protocol
+    ///   nonce) or `NONCE_KEY_MAX` (nonce-free mode, so `getNonce` always reads `0`).
     /// - [`INonceManager::NonceOverflow`] — the channel nonce is already `u64::MAX`.
     pub fn increment_nonce(&mut self, account: Address, nonce_key: U256) -> Result<u64> {
-        if nonce_key == Self::PROTOCOL_NONCE_KEY {
+        if nonce_key == Self::PROTOCOL_NONCE_KEY || nonce_key == Self::NONCE_FREE_KEY {
             return Err(BasePrecompileError::revert(INonceManager::InvalidNonceKey {}));
         }
 
         let current = self.nonces.at(&account).at(&nonce_key).read()?;
-
-        // The nonce write and its NonceIncremented event must commit together;
-        // guard them with a checkpoint so a failure after the write (e.g. during
-        // event emission) reverts the advanced nonce rather than leaving it
-        // advanced without a log. The guard reverts on drop unless committed.
-        let checkpoint = self.storage.checkpoint();
-
-        self.__initialize()?;
         let new_nonce = current
             .checked_add(1)
             .ok_or_else(|| BasePrecompileError::revert(INonceManager::NonceOverflow {}))?;
-        self.nonces.at_mut(&account).at_mut(&nonce_key).write(new_nonce)?;
-        self.emit_event(INonceManager::NonceIncremented {
-            account,
-            nonceKey: nonce_key,
-            newNonce: new_nonce,
-        })?;
 
-        checkpoint.commit();
+        self.__initialize()?;
+        self.nonces.at_mut(&account).at_mut(&nonce_key).write(new_nonce)?;
         Ok(new_nonce)
     }
 
     /// Returns whether `hash` has been recorded and has not yet expired relative
-    /// to `now` (Unix **milliseconds**).
+    /// to `now_ms` (Unix milliseconds).
     ///
-    /// Intended for transaction-pool replay checks. `now` is a caller-supplied
+    /// Intended for transaction-pool replay checks. `now_ms` is a caller-supplied
     /// timestamp (in milliseconds) because the mempool has no block context and
-    /// uses wall-clock time, whereas [`Self::check_and_mark_expiring_nonce`] reads
-    /// the block timestamp internally at inclusion. The two clocks can disagree
+    /// uses wall-clock time, whereas [`Self::check_and_mark_expiring_nonce`] is
+    /// given the including block's timestamp. The two clocks can disagree
     /// near an entry's expiry boundary; this getter is an advisory pre-filter and
     /// the block-timestamp check at inclusion is authoritative.
-    pub fn is_expiring_nonce_seen(&self, hash: B256, now: u64) -> Result<bool> {
-        let expiry = self.expiring_nonce_seen.at(&hash).read()?;
-        Ok(expiry != 0 && expiry > now)
+    pub fn is_expiring_nonce_seen(&self, hash: B256, now_ms: u64) -> Result<bool> {
+        let expiry_ms = self.expiring_nonce_seen.at(&hash).read()?;
+        Ok(expiry_ms != 0 && expiry_ms > now_ms)
     }
 
     /// Validates and records an expiring-nonce transaction, providing replay
-    /// protection for nonce-free EIP-8130 transactions.
+    /// protection for nonce-free Base transactions.
     ///
-    /// `expiring_nonce_hash` is the canonical `TxEip8130::replay_id`:
+    /// `expiring_nonce_hash` is the canonical `TxBase::replay_id`:
     /// `keccak256(REPLAY_ID_TYPE || rlp([chain_id, resolved_sender, valid_after,
     /// valid_before, account_changes, calls, metadata, payer]))`. Fees, nonce
     /// fields, and authentication blobs are omitted, so fee-bumped or re-signed
@@ -190,38 +194,42 @@ impl NonceManagerStorage<'_> {
     /// The hash is recorded in a circular buffer that reclaims expired slots as
     /// the write pointer advances.
     ///
-    /// `valid_before` and the internal `now` are both Unix **milliseconds**;
-    /// `now` is `block.timestamp * 1000`, so this is the authoritative
-    /// inclusion-time replay check (cf. the advisory, wall-clock-based
+    /// `valid_before_ms` and `now_ms` are both Unix milliseconds. `now_ms` must
+    /// be the including block's millisecond timestamp, so this is the
+    /// authoritative inclusion-time replay check (cf. the advisory
     /// [`Self::is_expiring_nonce_seen`] used by the mempool).
     ///
-    /// Intended for the EIP-8130 execution layer; not reachable through ABI
+    /// Intended for the Base transaction execution layer; not reachable through ABI
     /// dispatch.
     ///
     /// # Errors
-    /// - [`INonceManager::InvalidExpiringNonceExpiry`] — `valid_before` is not in
-    ///   `(now, now + NONCE_FREE_EXPIRY_WINDOW]`.
+    /// - [`INonceManager::InvalidReplayId`] — the hash is zero, the ring's
+    ///   empty-slot sentinel.
+    /// - [`INonceManager::InvalidExpiringNonceExpiry`] — `valid_before_ms` is not in
+    ///   `(now_ms, now_ms + NONCE_FREE_EXPIRY_WINDOW]`.
     /// - [`INonceManager::ExpiringNonceReplay`] — the hash is already recorded and unexpired.
     /// - [`INonceManager::ExpiringNonceSetFull`] — the ring slot holds an unexpired entry
     ///   that cannot be reclaimed.
     pub fn check_and_mark_expiring_nonce(
         &mut self,
         expiring_nonce_hash: B256,
-        valid_before: u64,
+        valid_before_ms: u64,
+        now_ms: u64,
     ) -> Result<()> {
-        // Both `valid_before` and this `now` are Unix milliseconds; the EIP
-        // evaluates the window against `block.timestamp * 1000`.
-        let now: u64 = self.storage.timestamp().saturating_to::<u64>().saturating_mul(1_000);
+        if expiring_nonce_hash == B256::ZERO {
+            return Err(BasePrecompileError::revert(INonceManager::InvalidReplayId {}));
+        }
 
-        // 1. Validate the expiry window: must be in (now, now + MAX_EXPIRY_MS].
-        if valid_before <= now || valid_before > now.saturating_add(Self::NONCE_FREE_EXPIRY_WINDOW)
+        // 1. Validate the expiry window: must be in (now_ms, now_ms + NONCE_FREE_EXPIRY_WINDOW].
+        if valid_before_ms <= now_ms
+            || valid_before_ms > now_ms.saturating_add(Self::NONCE_FREE_EXPIRY_WINDOW)
         {
             return Err(BasePrecompileError::revert(INonceManager::InvalidExpiringNonceExpiry {}));
         }
 
         // 2. Replay check: reject if the hash is already seen and not yet expired.
         let seen_expiry = self.expiring_nonce_seen.at(&expiring_nonce_hash).read()?;
-        if seen_expiry != 0 && seen_expiry > now {
+        if seen_expiry != 0 && seen_expiry > now_ms {
             return Err(BasePrecompileError::revert(INonceManager::ExpiringNonceReplay {}));
         }
 
@@ -236,8 +244,13 @@ impl NonceManagerStorage<'_> {
 
         self.__initialize()?;
 
-        // 3. Inspect the entry the write pointer currently references.
-        let ptr = self.expiring_nonce_ring_ptr.read()?;
+        // 3. Inspect the entry the write pointer currently references. A pointer
+        // at or past capacity can only come from corrupted state; restart at 0
+        // rather than touch a slot outside the ring.
+        let ptr = match self.expiring_nonce_ring_ptr.read()? {
+            ptr if ptr < Self::REPLAY_BUFFER_CAPACITY => ptr,
+            _ => 0,
+        };
         let old_hash = self.expiring_nonce_ring.at(&ptr).read()?;
 
         // 4. Reclaim the slot only if its occupant has expired (or is empty).
@@ -245,7 +258,7 @@ impl NonceManagerStorage<'_> {
         // pointer wraps, but verify in case throughput exceeds expectations.
         if old_hash != B256::ZERO {
             let old_expiry = self.expiring_nonce_seen.at(&old_hash).read()?;
-            if old_expiry != 0 && old_expiry > now {
+            if old_expiry != 0 && old_expiry > now_ms {
                 return Err(BasePrecompileError::revert(INonceManager::ExpiringNonceSetFull {}));
             }
             self.expiring_nonce_seen.at_mut(&old_hash).write(0)?;
@@ -253,13 +266,10 @@ impl NonceManagerStorage<'_> {
 
         // 5. Record the new entry.
         self.expiring_nonce_ring.at_mut(&ptr).write(expiring_nonce_hash)?;
-        self.expiring_nonce_seen.at_mut(&expiring_nonce_hash).write(valid_before)?;
+        self.expiring_nonce_seen.at_mut(&expiring_nonce_hash).write(valid_before_ms)?;
 
-        // 6. Advance the write pointer, wrapping at capacity (not u32::MAX).
-        // `wrapping_add` is defensive: a corrupted ptr at u32::MAX wraps to 0
-        // (still < capacity) rather than panicking in debug builds.
-        let incremented = ptr.wrapping_add(1);
-        let next = if incremented >= Self::REPLAY_BUFFER_CAPACITY { 0 } else { incremented };
+        // 6. Advance the write pointer, wrapping at capacity.
+        let next = (ptr + 1) % Self::REPLAY_BUFFER_CAPACITY;
         self.expiring_nonce_ring_ptr.write(next)?;
 
         checkpoint.commit();
@@ -270,6 +280,7 @@ impl NonceManagerStorage<'_> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, B256, U256, address};
+    use base_common_base_tx::TxBaseGasSchedule;
     use base_precompile_storage::{
         BasePrecompileError, Handler, HashMapStorageProvider, StorageCtx, StorageKey,
     };
@@ -301,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn increment_nonce_advances_and_emits_event() {
+    fn increment_nonce_advances_without_logging() {
         let mut storage = HashMapStorageProvider::new(1);
         let nonce_key = U256::from(5);
         StorageCtx::enter(&mut storage, |ctx| {
@@ -309,7 +320,7 @@ mod tests {
             assert_eq!(mgr.increment_nonce(ACCOUNT_A, nonce_key).unwrap(), 1);
             assert_eq!(mgr.increment_nonce(ACCOUNT_A, nonce_key).unwrap(), 2);
         });
-        assert_eq!(storage.get_events(NonceManagerStorage::ADDRESS).len(), 2);
+        assert!(storage.get_events(NonceManagerStorage::ADDRESS).is_empty());
         StorageCtx::enter(&mut storage, |ctx| {
             assert_eq!(NonceManagerStorage::new(ctx).get_nonce(ACCOUNT_A, nonce_key).unwrap(), 2);
         });
@@ -345,6 +356,17 @@ mod tests {
     }
 
     #[test]
+    fn increment_nonce_rejects_nonce_free_key() {
+        let mut storage = HashMapStorageProvider::new(1);
+        StorageCtx::enter(&mut storage, |ctx| {
+            let mut mgr = NonceManagerStorage::new(ctx);
+            let err = mgr.increment_nonce(ACCOUNT_A, U256::MAX).unwrap_err();
+            assert_eq!(err, BasePrecompileError::revert(INonceManager::InvalidNonceKey {}));
+            assert_eq!(mgr.get_nonce(ACCOUNT_A, U256::MAX).unwrap(), 0);
+        });
+    }
+
+    #[test]
     fn increment_nonce_rejects_overflow() {
         let mut storage = HashMapStorageProvider::new(1);
         let nonce_key = U256::from(9);
@@ -373,7 +395,7 @@ mod tests {
             mgr.expiring_nonce_seen.at_mut(&occupant).write(now_ms + 20_000).unwrap();
 
             let err = mgr
-                .check_and_mark_expiring_nonce(B256::repeat_byte(0xCD), now_ms + 20_000)
+                .check_and_mark_expiring_nonce(B256::repeat_byte(0xCD), now_ms + 20_000, now_ms)
                 .unwrap_err();
             assert_eq!(err, BasePrecompileError::revert(INonceManager::ExpiringNonceSetFull {}));
         });
@@ -408,8 +430,8 @@ mod tests {
         StorageCtx::enter(&mut storage, |ctx| {
             let mut mgr = NonceManagerStorage::new(ctx);
             let hash = B256::repeat_byte(0x11);
-            mgr.check_and_mark_expiring_nonce(hash, now_ms + 20_000).unwrap();
-            let err = mgr.check_and_mark_expiring_nonce(hash, now_ms + 20_000).unwrap_err();
+            mgr.check_and_mark_expiring_nonce(hash, now_ms + 20_000, now_ms).unwrap();
+            let err = mgr.check_and_mark_expiring_nonce(hash, now_ms + 20_000, now_ms).unwrap_err();
             assert_eq!(err, BasePrecompileError::revert(INonceManager::ExpiringNonceReplay {}));
         });
     }
@@ -419,21 +441,28 @@ mod tests {
         let mut storage = HashMapStorageProvider::new(1);
         let now = 1_000u64;
         storage.set_timestamp(U256::from(now));
-        // The inclusion-time check compares `valid_before` (ms) against
-        // `block.timestamp * 1000`, so build the window relative to `now_ms`.
-        let now_ms = now * 1_000;
+        // The window is evaluated against the caller's millisecond clock, which
+        // carries sub-second precision the seconds-based block timestamp lacks.
+        let now_ms = now * 1_000 + 400;
         StorageCtx::enter(&mut storage, |ctx| {
             let mut mgr = NonceManagerStorage::new(ctx);
             let hash = B256::repeat_byte(0x22);
             let invalid = BasePrecompileError::revert(INonceManager::InvalidExpiringNonceExpiry {});
 
             // In the past, exactly now, and beyond the max window all fail.
-            assert_eq!(mgr.check_and_mark_expiring_nonce(hash, now_ms - 1).unwrap_err(), invalid);
-            assert_eq!(mgr.check_and_mark_expiring_nonce(hash, now_ms).unwrap_err(), invalid);
+            assert_eq!(
+                mgr.check_and_mark_expiring_nonce(hash, now_ms - 1, now_ms).unwrap_err(),
+                invalid
+            );
+            assert_eq!(
+                mgr.check_and_mark_expiring_nonce(hash, now_ms, now_ms).unwrap_err(),
+                invalid
+            );
             assert_eq!(
                 mgr.check_and_mark_expiring_nonce(
                     hash,
-                    now_ms + NonceManagerStorage::NONCE_FREE_EXPIRY_WINDOW + 1
+                    now_ms + NonceManagerStorage::NONCE_FREE_EXPIRY_WINDOW + 1,
+                    now_ms
                 )
                 .unwrap_err(),
                 invalid
@@ -443,6 +472,7 @@ mod tests {
             mgr.check_and_mark_expiring_nonce(
                 hash,
                 now_ms + NonceManagerStorage::NONCE_FREE_EXPIRY_WINDOW,
+                now_ms,
             )
             .unwrap();
         });
@@ -458,7 +488,7 @@ mod tests {
         StorageCtx::enter(&mut storage, |ctx| {
             let mut mgr = NonceManagerStorage::new(ctx);
             let hash = B256::repeat_byte(0x33);
-            mgr.check_and_mark_expiring_nonce(hash, valid_before).unwrap();
+            mgr.check_and_mark_expiring_nonce(hash, valid_before, now_ms).unwrap();
             assert!(mgr.is_expiring_nonce_seen(hash, now_ms).unwrap());
             assert!(!mgr.is_expiring_nonce_seen(hash, valid_before + 1).unwrap());
         });
@@ -468,7 +498,8 @@ mod tests {
     fn expiring_nonce_ring_pointer_wraps_at_capacity() {
         let mut storage = HashMapStorageProvider::new(1);
         let now = 1_000u64;
-        let valid_before = now * 1_000 + 20_000;
+        let now_ms = now * 1_000;
+        let valid_before = now_ms + 20_000;
         storage.set_timestamp(U256::from(now));
         StorageCtx::enter(&mut storage, |ctx| {
             let mut mgr = NonceManagerStorage::new(ctx);
@@ -477,11 +508,43 @@ mod tests {
                 .write(NonceManagerStorage::REPLAY_BUFFER_CAPACITY - 1)
                 .unwrap();
 
-            mgr.check_and_mark_expiring_nonce(B256::repeat_byte(0x77), valid_before).unwrap();
+            mgr.check_and_mark_expiring_nonce(B256::repeat_byte(0x77), valid_before, now_ms)
+                .unwrap();
             assert_eq!(mgr.expiring_nonce_ring_ptr.read().unwrap(), 0);
 
-            mgr.check_and_mark_expiring_nonce(B256::repeat_byte(0x88), valid_before).unwrap();
+            mgr.check_and_mark_expiring_nonce(B256::repeat_byte(0x88), valid_before, now_ms)
+                .unwrap();
             assert_eq!(mgr.expiring_nonce_ring_ptr.read().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn expiring_nonce_ring_pointer_past_capacity_restarts_at_zero() {
+        let mut storage = HashMapStorageProvider::new(1);
+        let now_ms = 1_000_000u64;
+        StorageCtx::enter(&mut storage, |ctx| {
+            let mut mgr = NonceManagerStorage::new(ctx);
+            mgr.expiring_nonce_ring_ptr.write(u32::MAX).unwrap();
+
+            let hash = B256::repeat_byte(0x99);
+            mgr.check_and_mark_expiring_nonce(hash, now_ms + 20_000, now_ms).unwrap();
+
+            assert_eq!(mgr.expiring_nonce_ring.at(&0).read().unwrap(), hash);
+            assert_eq!(mgr.expiring_nonce_ring.at(&u32::MAX).read().unwrap(), B256::ZERO);
+            assert_eq!(mgr.expiring_nonce_ring_ptr.read().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn expiring_nonce_rejects_zero_replay_id() {
+        let mut storage = HashMapStorageProvider::new(1);
+        let now_ms = 1_000_000u64;
+        StorageCtx::enter(&mut storage, |ctx| {
+            let mut mgr = NonceManagerStorage::new(ctx);
+            let err =
+                mgr.check_and_mark_expiring_nonce(B256::ZERO, now_ms + 20_000, now_ms).unwrap_err();
+            assert_eq!(err, BasePrecompileError::revert(INonceManager::InvalidReplayId {}));
+            assert_eq!(mgr.expiring_nonce_ring_ptr.read().unwrap(), 0);
         });
     }
 
@@ -564,17 +627,21 @@ mod tests {
     /// `(block_gas_limit / min_tx_gas) * ceil(window / block_time)`, which must
     /// not exceed [`NonceManagerStorage::REPLAY_BUFFER_CAPACITY`].
     ///
-    /// This test pins the throughput ceiling the buffer is sized for (matching
-    /// the "~10k TPS for ~30s" note on `REPLAY_BUFFER_CAPACITY`). Raising
-    /// [`NonceManagerStorage::NONCE_FREE_EXPIRY_WINDOW`] without growing the
-    /// buffer (or shrinking the supported gas limit) breaks the invariant and
-    /// fails here — a deliberate fork-level tripwire.
+    /// This test pins the throughput ceiling the buffer is sized for. Raising
+    /// [`NonceManagerStorage::NONCE_FREE_EXPIRY_WINDOW`] or lowering the
+    /// cheapest nonce-free transaction's gas without growing the buffer (or
+    /// shrinking the supported gas limit) breaks the invariant and fails here —
+    /// a deliberate fork-level tripwire.
     #[test]
     fn replay_buffer_covers_peak_nonce_free_throughput() {
         // Conservative Base worst-case chain parameters.
         const BLOCK_GAS_LIMIT: u64 = 600_000_000;
         const BLOCK_TIME_SECS: u64 = 2;
-        const MIN_TX_GAS: u64 = 30_000;
+        // The cheapest nonce-free transaction, before its payload bytes.
+        const MIN_TX_GAS: u64 = TxBaseGasSchedule::AA_BASE_COST
+            + TxBaseGasSchedule::NONCE_FREE_COST
+            + TxBaseGasSchedule::AUTH_EXEC_K1
+            + TxBaseGasSchedule::COLD_SLOAD;
 
         let max_txs_per_block = BLOCK_GAS_LIMIT / MIN_TX_GAS;
         // NONCE_FREE_EXPIRY_WINDOW is in milliseconds; the block cadence is in

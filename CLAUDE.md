@@ -1,5 +1,14 @@
 # Agent Instructions
 
+## Repository Layout
+
+- `bin/`: thin binary crates (node, builder, consensus, basectl, proposer, challenger, prover services, and others).
+- `crates/`: library crates grouped as `batcher`, `builder`, `common`, `consensus`, `execution`, `infra`, `proof`, `utilities`.
+- `acceptance/`, `actions/`, `etc/systems/`: real-devnet acceptance scenarios, action tests, and system tests.
+- `etc/`: Docker and Compose files, `just` modules, CI and local scripts, upstream pins, and tools.
+- `docs/`: cross-cutting guides and specs. Crate and binary docs are READMEs next to their source.
+- Run `just` to list recipes. [docs/guides/TESTING.md](docs/guides/TESTING.md) explains what `just ci`, `just pr`, and each check cover.
+
 ## Crate Architecture and Public API
 
 - All crate names must use the `base-` prefix, for example `base-enclave` or `base-builder-core`.
@@ -15,11 +24,12 @@
 - Sort `Cargo.toml` dependencies by line length (waterfall style) and preserve the workspace's logical grouping.
 - Put features sections at the bottom of manifests.
 - Every crate and binary manifest must inherit workspace lints with `[lints] workspace = true`.
+- Before choosing a new crate's directory, check its dependencies, including dev-dependencies, against `etc/scripts/ci/check-crate-deps.sh`, and run that script before opening a PR.
 - Do not enable dependency features in the workspace root `Cargo.toml`. Enable them only in the crates or binaries that need them to prevent feature leakage into `no_std` crates.
 
 ## Documentation and Lints
 
-- Find docs through [llms.txt](llms.txt) (one-line summary per doc) rather than grepping the tree. After adding, moving, deleting, or editing any Markdown doc, follow `.agents/skills/update-docs-index/SKILL.md`; CI fails on a stale index.
+- Docs are READMEs next to the code they describe, plus cross-cutting guides in `docs/guides/`. Open every doc with a short paragraph that says what it covers in plain terms, naming the generic concept alongside any codename (for example, "Azul network upgrade"), so a text search finds it.
 - Use `#![doc = include_str!("../README.md")]` for crate documentation in `lib.rs`; never use `//!` comments there.
 - Begin every `mod.rs` file with a `//!` module doc comment describing its contents.
 - Do not suppress Clippy warnings with `#![allow(missing_docs)]` or other allow-lints. Fix the underlying issue.
@@ -92,5 +102,6 @@ The tracing-regression framework (capture, invariants, JSON projection, golden) 
 - Keep modules and actor loops focused; put state-specific logic on the type that owns it.
 - Document contracts and non-obvious reasons, not code narration or change history; keep docs consistent with behavior.
 - Preserve historical fork behavior and parity across execution paths; test both old and new fork behavior.
-- Avoid unnecessary I/O, cloning, and allocation on hot paths; benchmark production code when claiming performance gains.
+- Cost hot-path work at its production frequency, not per call. Hot paths and their rates are listed in [docs/guides/HOT_PATH_PERFORMANCE_REVIEW.md](docs/guides/HOT_PATH_PERFORMANCE_REVIEW.md). Keep allocation, cloning, serialization, I/O, and metric-handle lookups out of per-candidate work, and do not scan pool-sized collections per candidate or rejection.
+- Measure default-off features with the feature enabled, and benchmark production code when claiming performance gains.
 - Make async lifetimes explicit: bound waits, distinguish retryable from terminal errors, and clean up tasks on failure and shutdown.

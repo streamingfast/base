@@ -4,10 +4,12 @@ use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderBuilder};
 use anyhow::{Context, Result};
 use base_common_chains::{ChainConfig, rollup_config};
-use base_common_genesis::{RollupConfig, UpgradeConfig};
+use base_common_genesis::UpgradeConfig;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use url::Url;
+
+use crate::ConsensusClient;
 
 /// Configuration for one Kubernetes pod group rendered by the pods view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,13 +122,6 @@ pub struct ConductorNodeConfig {
     /// If set, the TUI can restart this container with `r`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_cl: Option<String>,
-    /// Flashblocks WebSocket endpoint for this sequencer's builder node.
-    ///
-    /// When set, the command center will automatically reconnect its flashblocks
-    /// stream to the current Raft leader's endpoint whenever leadership changes,
-    /// rather than staying connected to the original leader's now-idle socket.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flashblocks_ws: Option<Url>,
 }
 
 impl ConductorNodeConfig {
@@ -278,7 +273,6 @@ impl ConductorSource {
                     docker_conductor: None,
                     docker_el: None,
                     docker_cl: None,
-                    flashblocks_ws: None,
                 })
             }
         }
@@ -296,7 +290,7 @@ impl ConductorSource {
     /// discovered peers.
     pub fn synthesize_nodes(
         &self,
-        membership: &base_consensus_rpc::ClusterMembership,
+        membership: &base_consensus_rpc_types::ClusterMembership,
     ) -> Option<Vec<ConductorNodeConfig>> {
         let Self::Discover { bootstrap, ports } = self else { return None };
         let mut nodes = membership
@@ -314,7 +308,6 @@ impl ConductorSource {
                     docker_conductor: None,
                     docker_el: None,
                     docker_cl: None,
-                    flashblocks_ws: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -354,8 +347,6 @@ pub struct MonitoringConfig {
     /// Optional public L2 JSON-RPC endpoint used for network-reference reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_rpc: Option<Url>,
-    /// Flashblocks WebSocket endpoint URL.
-    pub flashblocks_ws: Url,
     /// L1 Ethereum JSON-RPC endpoint URL.
     pub l1_rpc: Url,
     /// Optional Base consensus node JSON-RPC endpoint URL.
@@ -415,6 +406,16 @@ pub struct MonitoringConfig {
     /// Kubernetes pod groups to display in the pods view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pods: Option<PodsConfig>,
+    /// Optional leader-transfer approval gateway. When set, direct leader
+    /// transfers are refused and go through the gateway instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_url: Option<Url>,
+    /// Shell command whose trimmed stdout is the approval gateway bearer token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_token_command: Option<String>,
+    /// Approval gateway per-request timeout in seconds (default 150).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_timeout_secs: Option<u64>,
 }
 
 impl MonitoringConfig {
@@ -462,6 +463,25 @@ impl MonitoringConfig {
             "sepolia" => Some("https://sepolia.basescan.org"),
             _ => None,
         }
+    }
+
+    /// Returns the L2 WebSocket endpoint for block subscriptions.
+    ///
+    /// Uses `el_ws_rpc` when set, otherwise `rpc` with its scheme switched to
+    /// WebSocket for nodes that serve both on one port.
+    pub fn l2_ws_rpc(&self) -> Option<Url> {
+        if let Some(url) = &self.el_ws_rpc {
+            return Some(url.clone());
+        }
+        let scheme = match self.rpc.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            "ws" | "wss" => return Some(self.rpc.clone()),
+            _ => return None,
+        };
+        let mut url = self.rpc.clone();
+        url.set_scheme(scheme).ok()?;
+        Some(url)
     }
 
     /// Returns the L1 explorer base URL for this chain, if known.
@@ -544,7 +564,6 @@ struct MonitoringConfigOverride {
     rpc: Option<Url>,
     el_ws_rpc: Option<Url>,
     public_rpc: Option<Url>,
-    flashblocks_ws: Option<Url>,
     l1_rpc: Option<Url>,
     consensus_node_rpc: Option<Url>,
     chain_id: Option<u64>,
@@ -562,6 +581,9 @@ struct MonitoringConfigOverride {
     validators: Option<Vec<ValidatorNodeConfig>>,
     proofs: Option<ProofsConfig>,
     pods: Option<PodsConfig>,
+    gate_url: Option<Url>,
+    gate_token_command: Option<String>,
+    gate_timeout_secs: Option<u64>,
 }
 
 impl MonitoringConfig {
@@ -597,7 +619,6 @@ impl MonitoringConfig {
             rpc: Url::parse("http://127.0.0.1:8545").unwrap(),
             el_ws_rpc: None,
             public_rpc: Some(Url::parse("https://mainnet.base.org").unwrap()),
-            flashblocks_ws: Url::parse("wss://mainnet.flashblocks.base.org/ws").unwrap(),
             l1_rpc: Url::parse("https://ethereum-rpc.publicnode.com").unwrap(),
             consensus_node_rpc: Some(Url::parse("http://127.0.0.1:9545").unwrap()),
             chain_id: Some(8453),
@@ -615,6 +636,9 @@ impl MonitoringConfig {
             validators: None,
             proofs: None,
             pods: None,
+            gate_url: None,
+            gate_token_command: None,
+            gate_timeout_secs: None,
         }
     }
 
@@ -626,7 +650,6 @@ impl MonitoringConfig {
             rpc: Url::parse("http://127.0.0.1:8545").unwrap(),
             el_ws_rpc: None,
             public_rpc: Some(Url::parse("https://sepolia.base.org").unwrap()),
-            flashblocks_ws: Url::parse("wss://sepolia.flashblocks.base.org/ws").unwrap(),
             l1_rpc: Url::parse("https://ethereum-sepolia-rpc.publicnode.com").unwrap(),
             consensus_node_rpc: Some(Url::parse("http://127.0.0.1:9545").unwrap()),
             chain_id: Some(84532),
@@ -644,6 +667,9 @@ impl MonitoringConfig {
             validators: None,
             proofs: None,
             pods: None,
+            gate_url: None,
+            gate_token_command: None,
+            gate_timeout_secs: None,
         }
     }
 
@@ -661,7 +687,6 @@ impl MonitoringConfig {
             rpc: Url::parse("http://localhost:7545").unwrap(),
             el_ws_rpc: Some(Url::parse("ws://localhost:7546").unwrap()),
             public_rpc: None,
-            flashblocks_ws: Url::parse("ws://localhost:7111").unwrap(),
             l1_rpc: Url::parse("http://localhost:4545").unwrap(),
             consensus_node_rpc: Some(Url::parse("http://localhost:7549").unwrap()),
             // Populated from optimism_rollupConfig in load_devnet.
@@ -684,7 +709,6 @@ impl MonitoringConfig {
                     docker_conductor: Some("op-conductor-0".to_string()),
                     docker_el: Some("base-builder".to_string()),
                     docker_cl: Some("base-builder".to_string()),
-                    flashblocks_ws: Some(Url::parse("ws://localhost:7111").unwrap()),
                 },
                 ConductorNodeConfig {
                     name: "op-conductor-1".to_string(),
@@ -696,7 +720,6 @@ impl MonitoringConfig {
                     docker_conductor: Some("op-conductor-1".to_string()),
                     docker_el: Some("base-sequencer-1".to_string()),
                     docker_cl: Some("base-sequencer-1".to_string()),
-                    flashblocks_ws: Some(Url::parse("ws://localhost:10111").unwrap()),
                 },
                 ConductorNodeConfig {
                     name: "op-conductor-2".to_string(),
@@ -708,7 +731,6 @@ impl MonitoringConfig {
                     docker_conductor: Some("op-conductor-2".to_string()),
                     docker_el: Some("base-sequencer-2".to_string()),
                     docker_cl: Some("base-sequencer-2".to_string()),
-                    flashblocks_ws: Some(Url::parse("ws://localhost:11111").unwrap()),
                 },
             ]),
             validators: Some(vec![
@@ -732,23 +754,10 @@ impl MonitoringConfig {
             discovery: None,
             proofs: None,
             pods: None,
+            gate_url: None,
+            gate_token_command: None,
+            gate_timeout_secs: None,
         }
-    }
-
-    /// Fetches the rollup config from the consensus node via the `optimism_rollupConfig` RPC method.
-    async fn fetch_rollup_config(consensus_node_url: &Url) -> Result<RollupConfig> {
-        let provider =
-            ProviderBuilder::new().connect(consensus_node_url.as_str()).await.with_context(
-                || format!("Failed to connect to consensus node at {consensus_node_url}"),
-            )?;
-
-        let config: RollupConfig =
-            provider
-                .raw_request("optimism_rollupConfig".into(), ())
-                .await
-                .with_context(|| "Failed to fetch rollup config from consensus node")?;
-
-        Ok(config)
     }
 
     /// Load config by name or path
@@ -808,9 +817,10 @@ impl MonitoringConfig {
         let consensus_node_url =
             config.consensus_node_rpc.as_ref().expect("devnet should have consensus_node_rpc");
 
-        let rollup_config = Self::fetch_rollup_config(consensus_node_url).await.with_context(
-            || "Failed to fetch rollup config from consensus node. Is the devnet running?",
-        )?;
+        let rollup_config = ConsensusClient::connect(consensus_node_url)?
+            .rollup_config()
+            .await
+            .context("Failed to fetch rollup config from consensus node. Is the devnet running?")?;
 
         config.system_config = rollup_config.l1_system_config_address;
         config.batcher_address = rollup_config.genesis.system_config.map(|sc| sc.batcher_address);
@@ -842,7 +852,6 @@ impl MonitoringConfig {
             rpc: overrides.rpc.unwrap_or(base.rpc),
             el_ws_rpc: overrides.el_ws_rpc.or(base.el_ws_rpc),
             public_rpc: overrides.public_rpc.or(base.public_rpc),
-            flashblocks_ws: overrides.flashblocks_ws.unwrap_or(base.flashblocks_ws),
             l1_rpc: overrides.l1_rpc.unwrap_or(base.l1_rpc),
             consensus_node_rpc: overrides.consensus_node_rpc.or(base.consensus_node_rpc),
             chain_id: overrides.chain_id.or(base.chain_id),
@@ -857,6 +866,9 @@ impl MonitoringConfig {
             validators: overrides.validators.or(base.validators),
             proofs: overrides.proofs.or(base.proofs),
             pods: overrides.pods.or(base.pods),
+            gate_url: overrides.gate_url.or(base.gate_url),
+            gate_token_command: overrides.gate_token_command.or(base.gate_token_command),
+            gate_timeout_secs: overrides.gate_timeout_secs.or(base.gate_timeout_secs),
         })
     }
 
@@ -867,7 +879,7 @@ impl MonitoringConfig {
 
 #[cfg(test)]
 mod tests {
-    use base_consensus_rpc::{ClusterMembership, ServerInfo, ServerSuffrage};
+    use base_consensus_rpc_types::{ClusterMembership, ServerInfo, ServerSuffrage};
 
     use super::*;
 
@@ -967,6 +979,17 @@ mod tests {
     }
 
     #[test]
+    fn l2_ws_rpc_prefers_el_ws_rpc_then_derives_from_rpc() {
+        let devnet = MonitoringConfig::devnet_base();
+        assert_eq!(devnet.l2_ws_rpc().unwrap().as_str(), "ws://localhost:7546/");
+
+        let mut config = MonitoringConfig::mainnet();
+        assert_eq!(config.l2_ws_rpc().unwrap().as_str(), "ws://127.0.0.1:8545/");
+        config.rpc = Url::parse("https://mainnet.base.org").unwrap();
+        assert_eq!(config.l2_ws_rpc().unwrap().as_str(), "wss://mainnet.base.org/");
+    }
+
+    #[test]
     fn test_devnet_base_config() {
         // Test the base devnet config structure (without RPC call)
         let devnet = MonitoringConfig::devnet_base();
@@ -974,7 +997,6 @@ mod tests {
         assert_eq!(devnet.rpc.as_str(), "http://localhost:7545/");
         assert_eq!(devnet.el_ws_rpc.unwrap().as_str(), "ws://localhost:7546/");
         assert!(devnet.public_rpc.is_none());
-        assert_eq!(devnet.flashblocks_ws.as_str(), "ws://localhost:7111/");
         assert_eq!(devnet.l1_rpc.as_str(), "http://localhost:4545/");
         assert_eq!(devnet.consensus_node_rpc.unwrap().as_str(), "http://localhost:7549/");
         assert_eq!(devnet.chain_id, None);

@@ -1,11 +1,4 @@
 //! Postgres integration tests for transaction event ingest.
-//!
-//! Run with:
-//!
-//! ```bash
-//! DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
-//!   cargo test -p audit-archiver-lib --test postgres_transaction_events -- --ignored
-//! ```
 
 use std::{
     path::PathBuf,
@@ -16,10 +9,11 @@ use std::{
 use audit_archiver_lib::{
     AuditArchiverApiServer, AuditArchiverRpc, DEFAULT_TRANSACTION_EVENT_BATCH_PATH,
     DEFAULT_TRANSACTION_EVENT_MAX_BATCH_SIZE, DEFAULT_TRANSACTION_EVENT_MAX_DATA_BYTES,
-    DEFAULT_TRANSACTION_EVENT_MAX_EVENT_BYTES, DEFAULT_TRANSACTION_EVENT_MAX_REQUEST_BYTES,
-    MAX_TRANSACTION_EVENT_INSERT_BATCH_SIZE, PgTransactionEventSink, RejectedTransactionEventQuery,
-    TransactionEventIngestConfig, TransactionEventRecord, TransactionEventRetentionConfig,
-    TransactionEventSchemaReadinessError, TransactionEventSink,
+    DEFAULT_TRANSACTION_EVENT_MAX_EVENT_BYTES, DEFAULT_TRANSACTION_EVENT_MAX_IN_FLIGHT_REQUESTS,
+    DEFAULT_TRANSACTION_EVENT_MAX_REQUEST_BYTES, MAX_TRANSACTION_EVENT_INSERT_BATCH_SIZE,
+    PgTransactionEventSink, RejectedTransactionEventQuery, TransactionEventIngestConfig,
+    TransactionEventRecord, TransactionEventRetentionConfig, TransactionEventSchemaReadinessError,
+    TransactionEventSink,
 };
 use axum::{
     body::{Body, to_bytes},
@@ -220,6 +214,7 @@ fn default_ingest_config() -> TransactionEventIngestConfig {
         max_event_bytes: DEFAULT_TRANSACTION_EVENT_MAX_EVENT_BYTES,
         max_data_bytes: DEFAULT_TRANSACTION_EVENT_MAX_DATA_BYTES,
         max_request_bytes: DEFAULT_TRANSACTION_EVENT_MAX_REQUEST_BYTES,
+        max_in_flight_requests: DEFAULT_TRANSACTION_EVENT_MAX_IN_FLIGHT_REQUESTS,
     }
 }
 
@@ -361,7 +356,37 @@ async fn postgres_fresh_database_runs_partitioned_migrations() -> anyhow::Result
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
             .await?;
-    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(versions, (1..=11).collect::<Vec<i64>>());
+
+    Ok(())
+}
+
+/// A migration role that owns the schema but not the database still applies
+/// every migration, leaving the prefetch depth at its default.
+#[tokio::test]
+async fn postgres_migrations_skip_io_concurrency_without_database_ownership() -> anyhow::Result<()>
+{
+    let harness = PostgresHarness::new().await?;
+    let admin = PgPoolOptions::new().max_connections(1).connect(&harness.database_url).await?;
+    for statement in [
+        "CREATE ROLE audit_archiver_migration LOGIN PASSWORD 'migration'",
+        "ALTER SCHEMA public OWNER TO audit_archiver_migration",
+    ] {
+        admin.execute(statement).await?;
+    }
+
+    let migration_url = harness.url_for("audit_archiver_migration", "migration");
+    PgTransactionEventSink::migrate(&migration_url).await?;
+
+    let migration = PgPoolOptions::new().max_connections(1).connect(&migration_url).await?;
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+            .fetch_all(&migration)
+            .await?;
+    assert_eq!(versions, (1..=11).collect::<Vec<i64>>());
+    let io_concurrency: String =
+        sqlx::query_scalar("SHOW effective_io_concurrency").fetch_one(&migration).await?;
+    assert_eq!(io_concurrency, "1");
 
     Ok(())
 }
@@ -493,6 +518,253 @@ async fn postgres_schema_is_partitioned_by_class_then_day() -> anyhow::Result<()
         })
         .collect();
     assert_eq!(hot_partitions(&pool).await?, expected);
+
+    Ok(())
+}
+
+/// 007 turns off vacuum truncation, which takes an ACCESS EXCLUSIVE lock that
+/// blocks inserts, on day partitions seeded before it ran and on partitions
+/// created after it, including their TOAST tables.
+#[tokio::test]
+async fn postgres_day_partitions_disable_vacuum_truncate() -> anyhow::Result<()> {
+    let harness = PostgresHarness::new().await?;
+    harness.create_grantee_roles().await?;
+    let pool = PgPoolOptions::new().max_connections(1).connect(&harness.database_url).await?;
+    Migrator::new(migrations_through(6)?).await?.run(&pool).await?;
+    let seeded_partitions = hot_partitions(&pool).await?;
+    assert!(!seeded_partitions.is_empty());
+
+    PgTransactionEventSink::migrate(&harness.database_url).await?;
+    let new_day = Utc::now().date_naive() + chrono::Duration::days(30);
+    let created: bool =
+        sqlx::query_scalar("SELECT public.transaction_events_v2_create_partition('warm', $1)")
+            .bind(new_day)
+            .fetch_one(&pool)
+            .await?;
+    assert!(created);
+
+    let partitions: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT c.relname::text, \
+                COALESCE(c.reloptions @> ARRAY['vacuum_truncate=false'], false) \
+                AND COALESCE(t.reloptions @> ARRAY['vacuum_truncate=false'], false) \
+         FROM pg_inherits i \
+         JOIN pg_class c ON c.oid = i.inhrelid \
+         JOIN pg_class t ON t.oid = c.reltoastrelid \
+         WHERE i.inhparent IN ( \
+             'transaction_events_v2_hot'::regclass, \
+             'transaction_events_v2_warm'::regclass, \
+             'transaction_events_v2_cold'::regclass) \
+         ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let names: Vec<&str> = partitions.iter().map(|(name, _)| name.as_str()).collect();
+    for seeded in &seeded_partitions {
+        assert!(names.contains(&seeded.as_str()), "{seeded} has no TOAST table");
+    }
+    let new_partition = format!("transaction_events_v2_warm_{}", new_day.format("%Y%m%d"));
+    assert!(names.contains(&new_partition.as_str()), "{new_partition} has no TOAST table");
+    let truncating: Vec<&str> = partitions
+        .iter()
+        .filter(|(_, disabled)| !disabled)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(truncating.is_empty(), "partitions still allow vacuum truncation: {truncating:?}");
+
+    Ok(())
+}
+
+/// 008 builds the extraction planning index on day partitions that are still
+/// empty, leaves populated ones to age out without it, and partitions created
+/// afterwards get it when they attach. The index covers `DataPilot`'s range
+/// split query, so the planner can answer it with an index-only scan.
+#[tokio::test]
+async fn postgres_ingested_at_btree_covers_extraction_planning() -> anyhow::Result<()> {
+    const INDEXED_PARTITIONS_SQL: &str = "SELECT c.relname::text FROM pg_index x \
+         JOIN pg_class c ON c.oid = x.indrelid \
+         JOIN pg_inherits i ON i.inhrelid = x.indexrelid \
+         WHERE i.inhparent = 'transaction_events_v2_hot_ingested_at_event_seq_idx'::regclass \
+         ORDER BY 1";
+
+    let harness = PostgresHarness::new().await?;
+    harness.create_grantee_roles().await?;
+    let pool = PgPoolOptions::new().max_connections(1).connect(&harness.database_url).await?;
+    Migrator::new(migrations_through(7)?).await?.run(&pool).await?;
+    let sink = PgTransactionEventSink::connect(&harness.database_url, 1).await?;
+    sink.insert_events(&[event(&unique_event_id())]).await?;
+    let today_partition =
+        format!("transaction_events_v2_hot_{}", Utc::now().date_naive().format("%Y%m%d"));
+    let seeded_partitions = hot_partitions(&pool).await?;
+    assert!(seeded_partitions.contains(&today_partition));
+
+    PgTransactionEventSink::migrate(&harness.database_url).await?;
+    let indexed: Vec<String> = sqlx::query_scalar(INDEXED_PARTITIONS_SQL).fetch_all(&pool).await?;
+    let expected: Vec<String> =
+        seeded_partitions.iter().filter(|name| **name != today_partition).cloned().collect();
+    assert_eq!(indexed, expected, "only empty seeded partitions are indexed");
+
+    let new_day = Utc::now().date_naive() + chrono::Duration::days(30);
+    let created: bool =
+        sqlx::query_scalar("SELECT public.transaction_events_v2_create_partition('hot', $1)")
+            .bind(new_day)
+            .fetch_one(&pool)
+            .await?;
+    assert!(created);
+    let new_partition = format!("transaction_events_v2_hot_{}", new_day.format("%Y%m%d"));
+    let indexed: Vec<String> = sqlx::query_scalar(INDEXED_PARTITIONS_SQL).fetch_all(&pool).await?;
+    assert!(indexed.contains(&new_partition), "{new_partition} has no planning index");
+
+    let mut conn = pool.acquire().await?;
+    conn.execute("SET enable_seqscan = off").await?;
+    conn.execute("SET enable_bitmapscan = off").await?;
+    let plan: Vec<String> = sqlx::query_scalar(&format!(
+        "EXPLAIN SELECT MIN(event_seq), MAX(event_seq), COUNT(*) FROM public.{new_partition} \
+         WHERE ingested_at IS NOT NULL AND ingested_at >= now() - interval '1 hour'"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    let plan = plan.join("\n");
+    assert!(plan.contains("Index Only Scan"), "planning query is not index-only:\n{plan}");
+
+    Ok(())
+}
+
+/// Migration 009 indexes only empty day partitions, 010 drops the hash-leading
+/// index, and lookups by hash skip the partitions populated before 009.
+#[tokio::test]
+async fn postgres_tx_hash_lookup_uses_hour_leading_index() -> anyhow::Result<()> {
+    const INDEXED_PARTITIONS_SQL: &str = "SELECT c.relname::text FROM pg_index x \
+         JOIN pg_class c ON c.oid = x.indrelid \
+         JOIN pg_inherits i ON i.inhrelid = x.indexrelid \
+         WHERE i.inhparent = 'transaction_events_v2_hot_event_hour_tx_hash_idx'::regclass \
+         ORDER BY 1";
+    const TX_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    let harness = PostgresHarness::new().await?;
+    harness.create_grantee_roles().await?;
+    let pool = PgPoolOptions::new().max_connections(1).connect(&harness.database_url).await?;
+    Migrator::new(migrations_through(8)?).await?.run(&pool).await?;
+    let sink = PgTransactionEventSink::connect(&harness.database_url, 1).await?;
+    let before = unique_event_id();
+    sink.insert_events(&[event(&before)]).await?;
+    let ids = |records: Vec<TransactionEventRecord>| {
+        records.into_iter().map(|record| record.event.event_id).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(sink.events_by_transaction_hash(TX_HASH, 10).await?),
+        vec![before],
+        "before 009 the lookup uses the hash-leading index"
+    );
+
+    let today_partition =
+        format!("transaction_events_v2_hot_{}", Utc::now().date_naive().format("%Y%m%d"));
+    let seeded_partitions = hot_partitions(&pool).await?;
+    assert!(seeded_partitions.contains(&today_partition));
+
+    PgTransactionEventSink::migrate(&harness.database_url).await?;
+    let indexed: Vec<String> = sqlx::query_scalar(INDEXED_PARTITIONS_SQL).fetch_all(&pool).await?;
+    let expected: Vec<String> =
+        seeded_partitions.iter().filter(|name| **name != today_partition).cloned().collect();
+    assert_eq!(indexed, expected, "only empty seeded partitions are indexed");
+    let old_index: Option<String> = sqlx::query_scalar(
+        "SELECT to_regclass('public.transaction_events_v2_tx_hash_event_time_idx')::text",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(old_index, None, "010 drops the hash-leading index");
+    assert!(
+        sink.events_by_transaction_hash(TX_HASH, 10).await?.is_empty(),
+        "the lookup skips the partition populated before 009"
+    );
+
+    let new_day = Utc::now().date_naive() + chrono::Duration::days(30);
+    let created: bool =
+        sqlx::query_scalar("SELECT public.transaction_events_v2_create_partition('hot', $1)")
+            .bind(new_day)
+            .fetch_one(&pool)
+            .await?;
+    assert!(created);
+    let new_partition = format!("transaction_events_v2_hot_{}", new_day.format("%Y%m%d"));
+    let indexed: Vec<String> = sqlx::query_scalar(INDEXED_PARTITIONS_SQL).fetch_all(&pool).await?;
+    assert!(indexed.contains(&new_partition), "{new_partition} has no hash index");
+
+    let mut conn = pool.acquire().await?;
+    conn.execute("SET enable_seqscan = off").await?;
+    let hour = new_day.and_hms_opt(5, 0, 0).unwrap().and_utc();
+    let plan: Vec<String> = sqlx::query_scalar(&format!(
+        "EXPLAIN SELECT event_id FROM public.{new_partition} \
+         WHERE tx_hash = '{TX_HASH}' AND event_hour = ANY(ARRAY['{}'::timestamptz])",
+        hour.to_rfc3339()
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    let plan = plan.join("\n");
+    assert!(plan.contains("event_hour_tx_hash_idx"), "hash lookup does not use the index:\n{plan}");
+
+    Ok(())
+}
+
+/// Migration 011 builds the `event_seq` btree only on empty day partitions, and
+/// an extraction slice's range query uses it on partitions created afterwards.
+#[tokio::test]
+async fn postgres_event_seq_btree_serves_extraction_slices() -> anyhow::Result<()> {
+    const INDEXED_PARTITIONS_SQL: &str = "SELECT c.relname::text FROM pg_index x \
+         JOIN pg_class c ON c.oid = x.indrelid \
+         JOIN pg_inherits i ON i.inhrelid = x.indexrelid \
+         WHERE i.inhparent = 'transaction_events_v2_hot_event_seq_btree_idx'::regclass \
+         ORDER BY 1";
+
+    let harness = PostgresHarness::new().await?;
+    harness.create_grantee_roles().await?;
+    let pool = PgPoolOptions::new().max_connections(1).connect(&harness.database_url).await?;
+    Migrator::new(migrations_through(10)?).await?.run(&pool).await?;
+    let sink = PgTransactionEventSink::connect(&harness.database_url, 1).await?;
+    sink.insert_events(&[event(&unique_event_id())]).await?;
+    let today_partition =
+        format!("transaction_events_v2_hot_{}", Utc::now().date_naive().format("%Y%m%d"));
+    let seeded_partitions = hot_partitions(&pool).await?;
+    assert!(seeded_partitions.contains(&today_partition));
+
+    PgTransactionEventSink::migrate(&harness.database_url).await?;
+    let indexed: Vec<String> = sqlx::query_scalar(INDEXED_PARTITIONS_SQL).fetch_all(&pool).await?;
+    let expected: Vec<String> =
+        seeded_partitions.iter().filter(|name| **name != today_partition).cloned().collect();
+    assert_eq!(indexed, expected, "only empty seeded partitions are indexed");
+
+    let new_day = Utc::now().date_naive() + chrono::Duration::days(30);
+    let created: bool =
+        sqlx::query_scalar("SELECT public.transaction_events_v2_create_partition('hot', $1)")
+            .bind(new_day)
+            .fetch_one(&pool)
+            .await?;
+    assert!(created);
+    let new_partition = format!("transaction_events_v2_hot_{}", new_day.format("%Y%m%d"));
+    let indexed: Vec<String> = sqlx::query_scalar(INDEXED_PARTITIONS_SQL).fetch_all(&pool).await?;
+    assert!(indexed.contains(&new_partition), "{new_partition} has no event_seq btree");
+    // Attach names the leaf index itself (`<partition>_event_seq_idx1`, since the
+    // BRIN index already has `_event_seq_idx`), so look it up.
+    let btree_index: String = sqlx::query_scalar(
+        "SELECT x.indexrelid::regclass::text FROM pg_index x \
+         JOIN pg_inherits i ON i.inhrelid = x.indexrelid \
+         WHERE i.inhparent = 'transaction_events_v2_hot_event_seq_btree_idx'::regclass \
+           AND x.indrelid = format('public.%I', $1::text)::regclass",
+    )
+    .bind(&new_partition)
+    .fetch_one(&pool)
+    .await?;
+
+    let mut conn = pool.acquire().await?;
+    conn.execute("SET enable_seqscan = off").await?;
+    conn.execute("SET enable_bitmapscan = off").await?;
+    let plan: Vec<String> = sqlx::query_scalar(&format!(
+        "EXPLAIN SELECT event_id FROM public.{new_partition} \
+         WHERE ingested_at >= now() - interval '1 hour' \
+           AND event_seq >= 1000 AND event_seq < 2000"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    let plan = plan.join("\n");
+    assert!(plan.contains(&btree_index), "slice range query does not use {btree_index}:\n{plan}");
 
     Ok(())
 }
@@ -888,8 +1160,9 @@ async fn postgres_maintenance_uses_retention_pool_when_ingest_is_busy() -> anyho
     Ok(())
 }
 
-/// Mirrors production roles: the migration role owns the schema and tables,
-/// and the runtime role only has DML plus EXECUTE on the partition functions.
+/// Mirrors production roles: the migration role owns the database, schema and
+/// tables, and the runtime role only has DML plus EXECUTE on the partition
+/// functions.
 #[tokio::test]
 async fn postgres_runtime_role_maintains_partitions_through_definer_functions() -> anyhow::Result<()>
 {
@@ -899,6 +1172,7 @@ async fn postgres_runtime_role_maintains_partitions_through_definer_functions() 
         "CREATE ROLE audit_archiver_migration LOGIN PASSWORD 'migration'",
         "CREATE ROLE audit_archiver LOGIN PASSWORD 'runtime'",
         "CREATE ROLE unrelated LOGIN PASSWORD 'unrelated'",
+        "ALTER DATABASE postgres OWNER TO audit_archiver_migration",
         "ALTER SCHEMA public OWNER TO audit_archiver_migration",
     ] {
         admin.execute(statement).await?;
@@ -906,6 +1180,15 @@ async fn postgres_runtime_role_maintains_partitions_through_definer_functions() 
 
     PgTransactionEventSink::migrate(&harness.url_for("audit_archiver_migration", "migration"))
         .await?;
+
+    // The database owner can set prefetch depth for sessions of other roles.
+    let unrelated = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&harness.url_for("unrelated", "unrelated"))
+        .await?;
+    let io_concurrency: String =
+        sqlx::query_scalar("SHOW effective_io_concurrency").fetch_one(&unrelated).await?;
+    assert_eq!(io_concurrency, "32", "new sessions inherit the database prefetch depth");
 
     let runtime_url = harness.url_for("audit_archiver", "runtime");
     let sink = PgTransactionEventSink::connect(&runtime_url, 1).await?;
@@ -954,10 +1237,6 @@ async fn postgres_runtime_role_maintains_partitions_through_definer_functions() 
     let direct_drop = runtime.execute(format!("DROP TABLE {partition}").as_str()).await;
     assert!(direct_drop.is_err(), "runtime role must not own partitions");
 
-    let unrelated = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&harness.url_for("unrelated", "unrelated"))
-        .await?;
     let call = sqlx::query("SELECT transaction_events_v2_detach_partition('hot', current_date)")
         .execute(&unrelated)
         .await;
@@ -1167,65 +1446,6 @@ async fn postgres_insert_does_not_leak_lock_timeout() -> anyhow::Result<()> {
         lock_timeout, "1s",
         "SET LOCAL lock_timeout leaked onto the pooled connection: {lock_timeout}"
     );
-
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres (set DATABASE_URL)"]
-async fn postgres_sink_persists_and_dedupes_by_event_id() {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let event_id = unique_event_id();
-    PgTransactionEventSink::migrate(&database_url).await.unwrap();
-    let pool = PgPoolOptions::new().max_connections(2).connect(&database_url).await.unwrap();
-    cleanup(&pool, &event_id).await;
-
-    let sink = PgTransactionEventSink::connect(&database_url, 2).await.unwrap();
-    let event = event(&event_id);
-
-    let first = sink.insert_events(std::slice::from_ref(&event)).await.unwrap();
-    assert!(first.inserted_event_ids.contains(&event_id));
-
-    let second = sink.insert_events(std::slice::from_ref(&event)).await.unwrap();
-    assert!(second.inserted_event_ids.is_empty());
-
-    let count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM transaction_events_v2 WHERE event_id = $1")
-            .bind(&event_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(count.0, 1);
-
-    cleanup(&pool, &event_id).await;
-}
-
-#[tokio::test]
-async fn postgres_query_finds_events_by_normalized_tx_hash() -> anyhow::Result<()> {
-    let harness = PostgresHarness::new().await?;
-    PgTransactionEventSink::migrate(&harness.database_url).await?;
-    let sink = PgTransactionEventSink::connect(&harness.database_url, 1).await?;
-    let event_id = unique_event_id();
-    sink.insert_events(&[event(&event_id)]).await?;
-
-    let lowercase = sink
-        .events_by_transaction_hash(
-            "0x1111111111111111111111111111111111111111111111111111111111111111",
-            10,
-        )
-        .await?;
-    assert_eq!(lowercase.len(), 1);
-    assert_eq!(lowercase[0].event.event_id, event_id);
-
-    let mixed_case_hash =
-        "0x1111111111111111111111111111111111111111111111111111111111111111".to_ascii_uppercase();
-    let mixed_case = sink.events_by_transaction_hash(&mixed_case_hash, 10).await?;
-    assert_eq!(mixed_case.len(), 1);
-    assert_eq!(mixed_case[0].event.event_id, event_id);
-
-    let block_events = sink.events_by_block_number(123, 10).await?;
-    assert_eq!(block_events.len(), 1);
-    assert_eq!(block_events[0].event.event_id, event_id);
 
     Ok(())
 }

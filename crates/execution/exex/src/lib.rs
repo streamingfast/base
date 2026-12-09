@@ -11,22 +11,26 @@ mod sync_target;
 use std::{sync::Arc, time::Duration};
 
 use alloy_consensus::BlockHeader;
-use alloy_eips::eip1898::BlockWithParent;
+use alloy_eips::{NumHash, eip1898::BlockWithParent};
 #[cfg(feature = "metrics")]
 use base_execution_trie::BaseProofsStore;
 use base_execution_trie::{
     BaseProofStoragePrunerTask, BaseProofsBatchStore, BaseProofsStorage,
     live::{BatchBlock, LiveTrieCollector},
     metrics::BlockMetrics,
+    proof::DatabaseStateRoot,
 };
 use futures::TryStreamExt;
 use reth_execution_types::Chain;
 use reth_exex::{ExExContext, ExExEvent, ExExNotification, ExExNotificationsStream};
 use reth_node_api::{FullNodeComponents, NodePrimitives, NodeTypes};
-use reth_provider::{BlockNumReader, BlockReader, TransactionVariant};
+use reth_provider::{
+    BlockHashReader, BlockNumReader, BlockReader, HeaderProvider, TransactionVariant,
+};
+use reth_trie::{HashedPostState, StateRoot};
 pub use sync_target::{CachedBlockTrieData, SyncTarget, SyncTargetState};
 use tokio::task;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Default safety threshold for the gap between stored earliest block and the configured
 /// window target. When exceeded on startup, the node refuses to auto-prune and asks the
@@ -232,6 +236,7 @@ where
     /// Main execution loop for the `ExEx`
     pub async fn run(mut self) -> eyre::Result<()> {
         self.ensure_initialized()?;
+        self.reconcile_with_canonical_chain()?;
         let sync_target = self.spawn_sync_task();
 
         // If storage is behind tip, start syncing immediately rather than waiting
@@ -309,6 +314,73 @@ where
         // can show outdated info. When metrics are disabled, this is a no-op.
         BlockMetrics::earliest_number().set(earliest_block_number as f64);
 
+        Ok(())
+    }
+
+    /// Unwinds stored history that may sit on a branch the chain abandoned while the node was
+    /// down.
+    ///
+    /// The `ExEx` writes blocks from `ChainCommitted` notifications, which reth emits before it
+    /// persists those blocks. After an unclean stop the store can therefore hold blocks above the
+    /// node's persisted tip, and the chain may have moved to another branch before they are seen
+    /// again. The store only records the hash of its tip, so the fork point cannot be located:
+    /// when the tip is not canonical, everything above the persisted tip is unwound and synced
+    /// again from the canonical chain. Reth's own `ExEx` head reconciliation does not cover this
+    /// because notifications are consumed without a head.
+    ///
+    /// Stored blocks at or below the persisted tip can also be stale when a reorg was received
+    /// but not yet applied by the sync task before the stop. The unwind therefore only proceeds
+    /// when the stored state root at the persisted tip matches the canonical header; otherwise the
+    /// fork point is unknown and the operator must unwind manually.
+    fn reconcile_with_canonical_chain(&self) -> eyre::Result<()> {
+        let Some((latest, latest_hash)) = self.storage.get_latest_block_number()? else {
+            return Ok(());
+        };
+        let provider = self.ctx.provider();
+        if provider.block_hash(latest)? == Some(latest_hash) {
+            return Ok(());
+        }
+
+        let unwind_required = || {
+            eyre::eyre!(
+                "Proofs storage tip {latest} ({latest_hash}) is not on the canonical chain. \
+                 Please run 'base-reth-node proofs unwind --target <BLOCK>' with a block at or \
+                 below the fork point before starting the node."
+            )
+        };
+        let persisted = provider.last_block_number()?;
+        if latest <= persisted {
+            return Err(unwind_required());
+        }
+
+        let persisted_header = provider
+            .sealed_header(persisted)?
+            .ok_or_else(|| eyre::eyre!("Missing header of persisted block {persisted}"))?;
+        let stored_root =
+            StateRoot::overlay_root(&self.storage, persisted, HashedPostState::default())?;
+        if stored_root != persisted_header.state_root() {
+            error!(
+                target: "base::exex",
+                persisted,
+                stored_root = %stored_root,
+                canonical_root = %persisted_header.state_root(),
+                "Proofs storage state at the persisted tip is not canonical"
+            );
+            return Err(unwind_required());
+        }
+
+        warn!(
+            target: "base::exex",
+            latest,
+            latest_hash = %latest_hash,
+            persisted,
+            "Proofs storage tip is not canonical, unwinding to the persisted tip"
+        );
+        // Unwinding reads only the number and parent hash of the first block it removes.
+        self.storage.unwind_history(BlockWithParent::new(
+            persisted_header.hash(),
+            NumHash::new(persisted + 1, Default::default()),
+        ))?;
         Ok(())
     }
 
@@ -513,8 +585,8 @@ where
             );
             return Ok(BatchBlock::Cached {
                 block_with_parent: cached.block_with_parent,
-                sorted_trie_updates: Arc::clone(&sorted.sorted.trie_updates),
-                sorted_post_state: Arc::clone(&sorted.sorted.hashed_state),
+                sorted_trie_updates: Arc::clone(&sorted.trie_updates),
+                sorted_post_state: Arc::clone(&sorted.hashed_state),
             });
         }
 
@@ -708,16 +780,19 @@ mod tests {
 
     use alloy_consensus::private::alloy_primitives::B256;
     use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
+    use alloy_genesis::Genesis;
     use base_execution_trie::{
         BaseProofsStorage, BaseProofsStore, BlockStateDiff, RocksdbProofsStorage,
     };
+    use reth_chainspec::ChainSpecBuilder;
     use reth_db::test_utils::tempdir_path;
     use reth_ethereum_primitives::{Block, Receipt};
     use reth_execution_types::{Chain, ExecutionOutcome};
-    use reth_primitives_traits::RecoveredBlock;
+    use reth_primitives_traits::{Account, RecoveredBlock};
     use reth_trie::{
-        ComputedTrieData, HashedPostStateSorted, LazyTrieData, updates::TrieUpdatesSorted,
+        HashedPostStateSorted, LazyTrieData, SortedTrieData, updates::TrieUpdatesSorted,
     };
+    use rstest::rstest;
 
     use super::*;
 
@@ -762,7 +837,7 @@ mod tests {
             }
             blocks.push(b);
 
-            let data = LazyTrieData::ready(ComputedTrieData::new(
+            let data = LazyTrieData::ready(SortedTrieData::new(
                 Arc::new(HashedPostStateSorted::default()),
                 Arc::new(TrieUpdatesSorted::default()),
             ));
@@ -847,198 +922,116 @@ mod tests {
         assert!(matches!(state, SyncTargetState::SyncUpTo { to: 1 }));
     }
 
-    #[tokio::test]
-    async fn handle_notification_chain_committed_caches_already_stored_blocks() {
-        // RocksDB proofs storage
-        let dir = tempdir_path();
-        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
-        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
-
-        init_storage(proofs.clone());
-
-        // Pre-store blocks 1..5 so storage is at block 5
-        store_blocks(1, 5, &proofs);
-
-        let (ctx, _handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
-
-        let exex = build_test_exex(ctx, proofs.clone());
-
-        let sync_target = SyncTarget::new();
-
-        // Handle notification for block 5 which is already stored - still caches
-        let new_chain = Arc::new(mk_chain_with_updates(5, 5, Some(hash_for_num(10))));
-        let notif = ExExNotification::ChainCommitted { new: new_chain };
-        exex.handle_notification(notif, &sync_target).expect("handle chain commit");
-
-        // State is set (sync loop will see latest >= target and skip)
-        let state = sync_target.take_state().expect("should have pending state");
-        assert!(matches!(state, SyncTargetState::SyncUpTo { to: 5 }));
-
-        // Storage is unchanged (notification handler doesn't write to storage)
-        let latest = proofs.get_latest_block_number().expect("get latest block").expect("ok");
-        assert_eq!(latest.0, 5);
-        assert_eq!(latest.1, hash_for_num(5));
+    enum ChainNotification {
+        Committed { new: (u64, u64) },
+        Reorged { old: (u64, u64), new: (u64, u64) },
+        Reverted { old: (u64, u64) },
     }
 
+    #[derive(Debug, Clone, Copy)]
+    enum ExpectedState {
+        SyncUpTo(u64),
+        RevertThenSync { revert_to: u64, sync_to: u64 },
+        Revert { revert_to: u64 },
+    }
+
+    #[rstest]
+    #[case::committed_caches_already_stored_blocks(
+        5,
+        ChainNotification::Committed { new: (5, 5) },
+        ExpectedState::SyncUpTo(5)
+    )]
+    #[case::reorged(
+        10,
+        ChainNotification::Reorged { old: (6, 10), new: (6, 12) },
+        ExpectedState::RevertThenSync { revert_to: 6, sync_to: 12 }
+    )]
+    #[case::reorged_beyond_stored_blocks(
+        10,
+        ChainNotification::Reorged { old: (12, 15), new: (12, 20) },
+        ExpectedState::RevertThenSync { revert_to: 12, sync_to: 20 }
+    )]
+    #[case::reverted(
+        10,
+        ChainNotification::Reverted { old: (9, 10) },
+        ExpectedState::Revert { revert_to: 9 }
+    )]
+    #[case::reverted_beyond_stored_blocks(
+        5,
+        ChainNotification::Reverted { old: (9, 10) },
+        ExpectedState::Revert { revert_to: 9 }
+    )]
     #[tokio::test]
-    async fn handle_notification_chain_reorged() {
-        // RocksDB proofs storage
+    async fn handle_notification_updates_sync_target_without_writing_storage(
+        #[case] stored_to: u64,
+        #[case] notification: ChainNotification,
+        #[case] expected: ExpectedState,
+    ) {
         let dir = tempdir_path();
         let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
         let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
 
         init_storage(proofs.clone());
-        store_blocks(1, 10, &proofs);
+        store_blocks(1, stored_to, &proofs);
 
         let (ctx, _handle) =
             reth_exex_test_utils::test_exex_context().await.expect("exex test context");
-
         let exex = build_test_exex(ctx, proofs.clone());
-
         let sync_target = SyncTarget::new();
 
-        // Now the tip is 10, and we want to reorg from block 6..12
-        let old_chain = Arc::new(mk_chain_with_updates(6, 10, None));
-        let new_chain = Arc::new(mk_chain_with_updates(6, 12, None));
+        let (notif, new_blocks) = match notification {
+            ChainNotification::Committed { new } => (
+                ExExNotification::ChainCommitted {
+                    new: Arc::new(mk_chain_with_updates(new.0, new.1, None)),
+                },
+                Some(new),
+            ),
+            ChainNotification::Reorged { old, new } => (
+                ExExNotification::ChainReorged {
+                    old: Arc::new(mk_chain_with_updates(old.0, old.1, None)),
+                    new: Arc::new(mk_chain_with_updates(new.0, new.1, None)),
+                },
+                Some(new),
+            ),
+            ChainNotification::Reverted { old } => (
+                ExExNotification::ChainReverted {
+                    old: Arc::new(mk_chain_with_updates(old.0, old.1, None)),
+                },
+                None,
+            ),
+        };
 
-        // Notification: chain reorged 6..12
-        let notif = ExExNotification::ChainReorged { new: new_chain, old: old_chain };
+        exex.handle_notification(notif, &sync_target).expect("handle notification");
 
-        exex.handle_notification(notif, &sync_target).expect("handle chain re-orged");
-
-        // Should have RevertThenSync state
         let state = sync_target.take_state().expect("should have pending state");
-        assert!(matches!(
-            state,
-            SyncTargetState::RevertThenSync { revert_to, sync_to: 12 }
-            if revert_to.block.number == 6
-        ));
-
-        // New chain blocks should be cached
-        for n in 6..=12 {
-            assert!(sync_target.take(n).is_some(), "block {n} should be cached");
+        match (expected, state) {
+            (ExpectedState::SyncUpTo(to), SyncTargetState::SyncUpTo { to: actual }) => {
+                assert_eq!(actual, to);
+            }
+            (
+                ExpectedState::RevertThenSync { revert_to, sync_to },
+                SyncTargetState::RevertThenSync { revert_to: actual_revert, sync_to: actual_sync },
+            ) => {
+                assert_eq!(actual_revert.block.number, revert_to);
+                assert_eq!(actual_sync, sync_to);
+            }
+            (
+                ExpectedState::Revert { revert_to },
+                SyncTargetState::Revert { revert_to: actual },
+            ) => {
+                assert_eq!(actual.block.number, revert_to);
+            }
+            (expected, state) => panic!("unexpected state: expected {expected:?}, got {state:?}"),
         }
 
-        // Storage unchanged (sync loop handles the actual revert)
-        let latest = proofs.get_latest_block_number().expect("get latest block").expect("ok").0;
-        assert_eq!(latest, 10);
-    }
+        if let Some((from, to)) = new_blocks {
+            for n in from..=to {
+                assert!(sync_target.take(n).is_some(), "block {n} should be cached");
+            }
+        }
 
-    #[tokio::test]
-    async fn handle_notification_chain_reorged_beyond_stored_blocks() {
-        // RocksDB proofs storage
-        let dir = tempdir_path();
-        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
-        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
-
-        init_storage(proofs.clone());
-        store_blocks(1, 10, &proofs);
-
-        let (ctx, _handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
-
-        let exex = build_test_exex(ctx, proofs.clone());
-
-        let sync_target = SyncTarget::new();
-
-        // Now the tip is 10, and we want to reorg from block 12..15
-        // Both chains share the same fork block (block 11)
-        let old_chain = Arc::new(mk_chain_with_updates(12, 15, None));
-        let new_chain = Arc::new(mk_chain_with_updates(12, 20, None));
-
-        // Notification: chain reorged 12..20
-        let notif = ExExNotification::ChainReorged { new: new_chain, old: old_chain };
-
-        exex.handle_notification(notif, &sync_target).expect("handle chain re-orged");
-
-        // State is set; sync loop will detect revert is beyond stored blocks
-        let state = sync_target.take_state().expect("should have pending state");
-        assert!(matches!(
-            state,
-            SyncTargetState::RevertThenSync { revert_to, sync_to: 20 }
-            if revert_to.block.number == 12
-        ));
-
-        // Storage unchanged
-        let latest = proofs.get_latest_block_number().expect("get latest block").expect("ok").0;
-        assert_eq!(latest, 10);
-    }
-
-    #[tokio::test]
-    async fn handle_notification_chain_reverted() {
-        // RocksDB proofs storage
-        let dir = tempdir_path();
-        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
-        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
-
-        init_storage(proofs.clone());
-        store_blocks(1, 10, &proofs);
-
-        let (ctx, _handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
-
-        let exex = build_test_exex(ctx, proofs.clone());
-
-        let sync_target = SyncTarget::new();
-
-        // Now the tip is 10, and we want to revert from block 9..10
-        let old_chain = Arc::new(mk_chain_with_updates(9, 10, None));
-
-        // Notification: chain reverted 9..10
-        let notif = ExExNotification::ChainReverted { old: old_chain };
-
-        exex.handle_notification(notif, &sync_target).expect("handle chain reverted");
-
-        // Should have Revert state
-        let state = sync_target.take_state().expect("should have pending state");
-        assert!(matches!(
-            state,
-            SyncTargetState::Revert { revert_to }
-            if revert_to.block.number == 9
-        ));
-
-        // Storage unchanged (sync loop handles the actual revert)
-        let latest = proofs.get_latest_block_number().expect("get latest block").expect("ok").0;
-        assert_eq!(latest, 10);
-    }
-
-    #[tokio::test]
-    async fn handle_notification_chain_reverted_beyond_stored_blocks() {
-        // RocksDB proofs storage
-        let dir = tempdir_path();
-        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
-        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
-
-        init_storage(proofs.clone());
-        store_blocks(1, 5, &proofs);
-
-        let (ctx, _handle) =
-            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
-
-        let exex = build_test_exex(ctx, proofs.clone());
-
-        let sync_target = SyncTarget::new();
-
-        // Now the tip is 5, and we want to revert from block 9..10
-        let old_chain = Arc::new(mk_chain_with_updates(9, 10, None));
-
-        // Notification: chain reverted 9..10
-        let notif = ExExNotification::ChainReverted { old: old_chain };
-
-        exex.handle_notification(notif, &sync_target).expect("handle chain reverted");
-
-        // State is set; sync loop will detect revert is beyond stored blocks
-        let state = sync_target.take_state().expect("should have pending state");
-        assert!(matches!(
-            state,
-            SyncTargetState::Revert { revert_to }
-            if revert_to.block.number == 9
-        ));
-
-        // Storage unchanged
-        let latest = proofs.get_latest_block_number().expect("get latest block").expect("ok").0;
-        assert_eq!(latest, 5);
+        let latest = proofs.get_latest_block_number().expect("get latest block").expect("ok");
+        assert_eq!(latest, (stored_to, hash_for_num(stored_to)));
     }
 
     #[tokio::test]
@@ -1097,6 +1090,127 @@ mod tests {
 
         let exex = build_test_exex(ctx, proofs.clone());
         exex.ensure_initialized().expect("should not return error");
+    }
+
+    /// Test context whose genesis has no accounts, so its state root matches an empty store.
+    async fn empty_genesis_exex_context()
+    -> (ExExContext<reth_exex_test_utils::Adapter>, reth_exex_test_utils::TestExExHandle) {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        reth_exex_test_utils::test_exex_context_with_chain_spec(chain_spec)
+            .await
+            .expect("exex test context")
+    }
+
+    /// Stores genesis as the earliest block, optionally with one account in its state, followed
+    /// by blocks `1..=5` that the node does not know.
+    fn init_storage_at<S: BaseProofsStore>(
+        storage: &BaseProofsStorage<S>,
+        genesis: BlockNumHash,
+        account: Option<Account>,
+    ) {
+        let mut diff = BlockStateDiff::default();
+        if let Some(account) = account {
+            diff.sorted_post_state = HashedPostState::default()
+                .with_accounts([(b256(0xaa), Some(account))])
+                .into_sorted();
+        }
+        storage.set_earliest_block_number(genesis.number, genesis.hash).expect("set earliest");
+        storage
+            .store_trie_updates(BlockWithParent::new(genesis.hash, genesis), diff)
+            .expect("store trie update");
+        let mut parent = genesis.hash;
+        for n in 1..=5 {
+            storage
+                .store_trie_updates(
+                    BlockWithParent::new(parent, BlockNumHash::new(n, hash_for_num(n))),
+                    BlockStateDiff::default(),
+                )
+                .expect("store trie update");
+            parent = hash_for_num(n);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_unwinds_blocks_above_persisted_tip() {
+        let dir = tempdir_path();
+        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
+        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
+
+        // The node has only persisted genesis; blocks 1..=5 were stored from notifications
+        // before an unclean stop.
+        let (ctx, handle) = empty_genesis_exex_context().await;
+        let genesis = handle.genesis.num_hash();
+        init_storage_at(&proofs, genesis, None);
+
+        let exex = build_test_exex(ctx, proofs.clone());
+        exex.reconcile_with_canonical_chain().expect("reconcile");
+
+        let latest = proofs.get_latest_block_number().expect("get latest").expect("ok");
+        assert_eq!(latest, (genesis.number, genesis.hash));
+    }
+
+    #[tokio::test]
+    async fn reconcile_errors_on_stale_state_below_persisted_tip() {
+        let dir = tempdir_path();
+        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
+        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
+
+        // Blocks above the persisted tip are unknown, and the stored state at the persisted tip
+        // differs from the canonical genesis, as when a reorg was queued but not applied.
+        let (ctx, handle) = empty_genesis_exex_context().await;
+        let genesis = handle.genesis.num_hash();
+        let account = Account { nonce: 1, ..Default::default() };
+        init_storage_at(&proofs, genesis, Some(account));
+
+        let exex = build_test_exex(ctx, proofs.clone());
+        let err = exex.reconcile_with_canonical_chain().expect_err("should return error");
+        assert!(err.to_string().contains("not on the canonical chain"), "{err}");
+
+        let latest = proofs.get_latest_block_number().expect("get latest").expect("ok");
+        assert_eq!(latest, (5, hash_for_num(5)));
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_canonical_tip() {
+        let dir = tempdir_path();
+        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
+        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
+
+        let (ctx, handle) =
+            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let genesis = handle.genesis.num_hash();
+        proofs.set_earliest_block_number(genesis.number, genesis.hash).expect("set earliest");
+        proofs
+            .store_trie_updates(
+                BlockWithParent::new(genesis.hash, genesis),
+                BlockStateDiff::default(),
+            )
+            .expect("store trie update");
+
+        let exex = build_test_exex(ctx, proofs.clone());
+        exex.reconcile_with_canonical_chain().expect("reconcile");
+
+        let latest = proofs.get_latest_block_number().expect("get latest").expect("ok");
+        assert_eq!(latest, (genesis.number, genesis.hash));
+    }
+
+    #[tokio::test]
+    async fn reconcile_errors_on_non_canonical_persisted_tip() {
+        let dir = tempdir_path();
+        let store = Arc::new(RocksdbProofsStorage::new(dir.as_path()).expect("env"));
+        let proofs: BaseProofsStorage<Arc<RocksdbProofsStorage>> = Arc::clone(&store).into();
+
+        // Stored block 0 has a different hash than the node's persisted genesis.
+        init_storage(proofs.clone());
+
+        let (ctx, _handle) =
+            reth_exex_test_utils::test_exex_context().await.expect("exex test context");
+        let exex = build_test_exex(ctx, proofs.clone());
+        let err = exex.reconcile_with_canonical_chain().expect_err("should return error");
+        assert!(err.to_string().contains("not on the canonical chain"), "{err}");
+
+        let latest = proofs.get_latest_block_number().expect("get latest").expect("ok");
+        assert_eq!(latest, (0, b256(0x00)));
     }
 
     #[tokio::test]

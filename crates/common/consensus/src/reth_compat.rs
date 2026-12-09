@@ -21,8 +21,8 @@ use reth_codecs::{
 };
 
 use crate::{
-    BaseBlock, BaseReceipt, BaseTxEnvelope, BaseTypedTransaction, DEPOSIT_TX_TYPE_ID,
-    DepositReceipt, EIP8130_TX_TYPE_ID, Eip8130Receipt, OpTxType, TxDeposit, TxEip8130,
+    BASE_TX_TYPE_ID, BaseBlock, BaseReceipt, BaseTxEnvelope, BaseTypedTransaction,
+    DEPOSIT_TX_TYPE_ID, DepositReceipt, OpTxType, TxBase, TxBaseReceipt, TxDeposit,
 };
 
 // ---------------------------------------------------------------------------
@@ -112,8 +112,8 @@ impl Compact for OpTxType {
                 buf.put_u8(DEPOSIT_TX_TYPE_ID);
                 COMPACT_EXTENDED_IDENTIFIER_FLAG
             }
-            Self::Eip8130 => {
-                buf.put_u8(EIP8130_TX_TYPE_ID);
+            Self::Base => {
+                buf.put_u8(BASE_TX_TYPE_ID);
                 COMPACT_EXTENDED_IDENTIFIER_FLAG
             }
         }
@@ -130,7 +130,7 @@ impl Compact for OpTxType {
                     match extended_identifier {
                         EIP7702_TX_TYPE_ID => Self::Eip7702,
                         DEPOSIT_TX_TYPE_ID => Self::Deposit,
-                        EIP8130_TX_TYPE_ID => Self::Eip8130,
+                        BASE_TX_TYPE_ID => Self::Base,
                         _ => panic!("Unsupported OpTxType identifier: {extended_identifier}"),
                     }
                 }
@@ -157,7 +157,7 @@ impl Compact for BaseTypedTransaction {
             Self::Eip1559(tx) => tx.to_compact(out),
             Self::Eip7702(tx) => tx.to_compact(out),
             Self::Deposit(tx) => tx.to_compact(out),
-            Self::Eip8130(tx) => tx.to_compact(out),
+            Self::Base(tx) => tx.to_compact(out),
         };
         identifier
     }
@@ -185,9 +185,9 @@ impl Compact for BaseTypedTransaction {
                 let (tx, buf) = Compact::from_compact(buf, buf.len());
                 (Self::Deposit(tx), buf)
             }
-            OpTxType::Eip8130 => {
-                let (tx, buf) = TxEip8130::from_compact(buf, buf.len());
-                (Self::Eip8130(tx), buf)
+            OpTxType::Base => {
+                let (tx, buf) = TxBase::from_compact(buf, buf.len());
+                (Self::Base(tx), buf)
             }
         }
     }
@@ -215,7 +215,7 @@ impl reth_codecs::alloy::transaction::ToTxCompact for BaseTxEnvelope {
             Self::Deposit(tx) => {
                 tx.to_compact(buf);
             }
-            Self::Eip8130(tx) => {
+            Self::Base(tx) => {
                 tx.to_compact(buf);
             }
         };
@@ -252,13 +252,13 @@ impl reth_codecs::alloy::transaction::FromTxCompact for BaseTxEnvelope {
                 let tx = Sealed::new(tx);
                 (Self::Deposit(tx), buf)
             }
-            OpTxType::Eip8130 => {
+            OpTxType::Base => {
                 let (tx, buf) = Compact::from_compact(buf, buf.len());
-                // EIP-8130 carries sender_auth / payer_auth inside the signed
+                // A Base transaction carries sender_auth / payer_auth inside the signed
                 // payload itself, so the outer envelope signature is only a
                 // placeholder mandated by the trait contract.
                 let _ = signature;
-                (Self::Eip8130(tx), buf)
+                (Self::Base(tx), buf)
             }
         }
     }
@@ -280,10 +280,10 @@ impl reth_codecs::alloy::transaction::Envelope for BaseTxEnvelope {
             Self::Eip7702(tx) => tx.signature(),
             // The `Envelope` trait forces a `&Signature` return, so neither variant can
             // signal absence the way `BaseTxEnvelope::signature` (which returns `Option`)
-            // does. Both Deposit and EIP-8130 AA transactions carry their own auth model
+            // does. Both Deposit and Base transactions carry their own auth model
             // and have no meaningful ECDSA signature: callers MUST NOT feed this value
             // into ECDSA recovery — it is an all-zero placeholder.
-            Self::Deposit(_) | Self::Eip8130(_) => &PLACEHOLDER_SIGNATURE,
+            Self::Deposit(_) | Self::Base(_) => &PLACEHOLDER_SIGNATURE,
         }
     }
 
@@ -313,43 +313,33 @@ impl Compact for BaseTxEnvelope {
 // Compact – BaseReceipt (via CompactZstd helper)
 // ---------------------------------------------------------------------------
 
-/// Backward-compatible `Compact` wrapper for the EIP-8130 per-phase statuses
-/// stored as the trailing field of [`CompactBaseReceipt`].
+/// Backward-compatible `Compact` wrapper for the Base transaction committed phase
+/// count stored as the trailing field of [`CompactBaseReceipt`].
 ///
-/// The reth `Compact` derive reads a trailing `Vec`/`Cow` field by calling
-/// `decode_varuint` on the remaining buffer, which panics when that buffer is
-/// empty. Receipts written before this field existed (every legacy/EIP-1559/
-/// deposit receipt already on disk) have no trailing bytes, so decoding them
-/// with the derive would panic. This wrapper makes the addition backward
-/// compatible:
+/// A plain `u64` field would be bit-packed into the derive's flags header and
+/// change the layout of every receipt already on disk. As the trailing custom
+/// field, this wrapper instead reads whatever bytes remain, so the addition is
+/// backward compatible:
 ///
-/// * `from_compact` returns an empty value when no trailing bytes remain, so
-///   pre-existing on-disk receipts decode unchanged.
-/// * `to_compact` writes nothing when the statuses are empty, so non-EIP-8130
-///   receipts (and EIP-8130 receipts with empty `calls`) stay byte-identical to
-///   the current on-disk format and never grow the encoding.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct CompactPhaseStatuses(Vec<u8>);
+/// * `to_compact` writes the count as trimmed big-endian bytes, which is nothing
+///   for `0`, so non-Base receipts stay byte-identical to the existing
+///   on-disk format.
+/// * `from_compact` decodes an empty remainder as `0`, so receipts written
+///   before this field existed decode unchanged.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CompactCommittedPhases(u64);
 
-impl Compact for CompactPhaseStatuses {
+impl Compact for CompactCommittedPhases {
     fn to_compact<B>(&self, buf: &mut B) -> usize
     where
         B: BufMut + AsMut<[u8]>,
     {
-        if self.0.is_empty() {
-            return 0;
-        }
         self.0.to_compact(buf)
     }
 
     fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-        // Receipts written before this field existed have no trailing bytes;
-        // decode them as empty rather than reading past the end of the buffer.
-        if buf.is_empty() {
-            return (Self(Vec::new()), buf);
-        }
-        let (statuses, buf) = Vec::<u8>::from_compact(buf, len);
-        (Self(statuses), buf)
+        let (committed_phases, buf) = u64::from_compact(buf, len);
+        (Self(committed_phases), buf)
     }
 }
 
@@ -367,12 +357,10 @@ struct CompactBaseReceipt<'a> {
     logs: Cow<'a, Vec<alloy_primitives::Log>>,
     deposit_nonce: Option<u64>,
     deposit_receipt_version: Option<u64>,
-    /// EIP-8130 per-phase execution statuses. Persisted to the node-local
-    /// database so `eth_getTransactionReceipt` can surface `phaseStatuses`;
-    /// excluded from the consensus receipt encoding. Empty for non-8130
-    /// receipts. Must remain the last field — see [`CompactPhaseStatuses`] for
-    /// the backward-compatibility contract with pre-existing on-disk receipts.
-    eip8130_phase_statuses: CompactPhaseStatuses,
+    /// Base transaction committed phase count. `0` for non-Base receipts. Must remain
+    /// the last field — see [`CompactCommittedPhases`] for the
+    /// backward-compatibility contract with pre-existing on-disk receipts.
+    base_tx_committed_phases: CompactCommittedPhases,
 }
 
 impl<'a> From<&'a BaseReceipt> for CompactBaseReceipt<'a> {
@@ -391,11 +379,9 @@ impl<'a> From<&'a BaseReceipt> for CompactBaseReceipt<'a> {
             } else {
                 None
             },
-            eip8130_phase_statuses: if let BaseReceipt::Eip8130(receipt) = receipt {
-                CompactPhaseStatuses(receipt.phase_statuses.clone())
-            } else {
-                CompactPhaseStatuses(Vec::new())
-            },
+            base_tx_committed_phases: CompactCommittedPhases(
+                if let BaseReceipt::Base(receipt) = receipt { receipt.committed_phases } else { 0 },
+            ),
             tx_type: receipt.tx_type(),
         }
     }
@@ -410,7 +396,7 @@ impl From<CompactBaseReceipt<'_>> for BaseReceipt {
             logs,
             deposit_nonce,
             deposit_receipt_version,
-            eip8130_phase_statuses,
+            base_tx_committed_phases,
         } = receipt;
 
         let inner =
@@ -424,9 +410,7 @@ impl From<CompactBaseReceipt<'_>> for BaseReceipt {
             OpTxType::Deposit => {
                 Self::Deposit(DepositReceipt { inner, deposit_nonce, deposit_receipt_version })
             }
-            OpTxType::Eip8130 => {
-                Self::Eip8130(Eip8130Receipt::new(inner, eip8130_phase_statuses.0))
-            }
+            OpTxType::Base => Self::Base(TxBaseReceipt::new(inner, base_tx_committed_phases.0)),
         }
     }
 }
@@ -490,9 +474,19 @@ pub trait DepositReceiptExt: reth_primitives_traits::Receipt {
 
     /// Returns a reference to the inner deposit receipt, if this is a deposit.
     fn as_deposit_receipt(&self) -> Option<&DepositReceipt>;
+
+    /// Returns a reference to the inner Base transaction receipt, if this is one.
+    fn as_base_tx_receipt(&self) -> Option<&TxBaseReceipt>;
 }
 
 impl DepositReceiptExt for BaseReceipt {
+    fn as_base_tx_receipt(&self) -> Option<&TxBaseReceipt> {
+        match self {
+            Self::Base(receipt) => Some(receipt),
+            _ => None,
+        }
+    }
+
     fn as_deposit_receipt_mut(&mut self) -> Option<&mut DepositReceipt> {
         match self {
             Self::Deposit(receipt) => Some(receipt),
@@ -536,38 +530,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_phase_statuses_empty_writes_nothing_and_decodes_empty() {
-        // Empty statuses must encode to zero bytes so non-8130 receipts (and
-        // empty-`calls` 8130 receipts) keep the pre-existing on-disk format.
+    fn compact_committed_phases_zero_writes_nothing_and_decodes_zero() {
+        // A zero count must encode to zero bytes so non-Base receipts keep the
+        // pre-existing on-disk format.
         let mut buf = Vec::new();
-        let written = CompactPhaseStatuses(Vec::new()).to_compact(&mut buf);
+        let written = CompactCommittedPhases(0).to_compact(&mut buf);
         assert_eq!(written, 0);
         assert!(buf.is_empty());
 
         // An empty trailing buffer (a receipt written before this field existed)
-        // must decode to empty rather than panic.
-        let (decoded, rest) = CompactPhaseStatuses::from_compact(&[], 0);
-        assert_eq!(decoded, CompactPhaseStatuses(Vec::new()));
+        // must decode to zero rather than panic.
+        let (decoded, rest) = CompactCommittedPhases::from_compact(&[], 0);
+        assert_eq!(decoded, CompactCommittedPhases(0));
         assert!(rest.is_empty());
     }
 
     #[test]
-    fn compact_phase_statuses_nonempty_roundtrips() {
-        let statuses = CompactPhaseStatuses(vec![0x01, 0x00]);
-        let mut buf = Vec::new();
-        statuses.to_compact(&mut buf);
-        assert!(!buf.is_empty());
-        let (decoded, _) = CompactPhaseStatuses::from_compact(&buf, buf.len());
-        assert_eq!(decoded, statuses);
-    }
-
-    #[test]
-    fn base_receipt_compact_decode_tolerates_missing_phase_statuses() {
-        // A non-8130 receipt encodes with zero trailing phase-status bytes, so
-        // its `Compact` byte stream is identical to receipts written before the
-        // `eip8130_phase_statuses` field existed. Decoding must not panic and
-        // must reproduce the original receipt — proving the field addition is
-        // backward compatible with pre-existing on-disk receipts.
+    fn base_receipt_compact_decode_tolerates_missing_committed_phases() {
+        // A non-Base receipt encodes with zero trailing bytes, so its `Compact`
+        // byte stream is identical to receipts written before the
+        // `base_tx_committed_phases` field existed.
         let receipt = BaseReceipt::Legacy(Receipt {
             status: true.into(),
             cumulative_gas_used: 21_000,
@@ -582,19 +564,16 @@ mod tests {
     }
 
     #[test]
-    fn base_receipt_compact_roundtrips_eip8130_phase_statuses() {
-        // Pins that `eip8130_phase_statuses` is wired through `CompactBaseReceipt`
-        // as the trailing field: a non-empty status array must survive a full
-        // encode/decode round-trip. Reordering or dropping the field (so an 8130
-        // receipt decodes via the empty-trailing tolerance path) would lose the
-        // statuses and fail this assertion.
-        let receipt = BaseReceipt::Eip8130(crate::Eip8130Receipt::new(
+    fn base_receipt_compact_roundtrips_base_tx_committed_phases() {
+        // A count that needs more than one byte must survive the trailing-field
+        // round-trip; dropping or reordering the field would decode it as `0`.
+        let receipt = BaseReceipt::Base(crate::TxBaseReceipt::new(
             Receipt {
-                status: true.into(),
+                status: false.into(),
                 cumulative_gas_used: 21_000,
                 logs: vec![Log::default()],
             },
-            vec![0x01, 0x00, 0x01],
+            1_000,
         ));
 
         let mut buf = Vec::new();
@@ -602,9 +581,5 @@ mod tests {
         let (decoded, _) = BaseReceipt::from_compact(&buf, len);
 
         assert_eq!(decoded, receipt);
-        let BaseReceipt::Eip8130(decoded) = decoded else {
-            panic!("decoded receipt must remain an EIP-8130 receipt");
-        };
-        assert_eq!(decoded.phase_statuses, vec![0x01, 0x00, 0x01]);
     }
 }

@@ -7,7 +7,7 @@
 mod common;
 
 use std::{
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -18,12 +18,13 @@ use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::TransactionRequest;
 use base_tx_manager::{SendState, SimpleTxManager, TxManager, TxManagerConfig, TxManagerError};
 use common::{
-    SAFE_ABORT_DEPTH, TEST_RECIPIENT, mine_block, pending_transaction, publish_simple_tx,
-    setup_with_config, setup_with_failing_signer, setup_without_automine, simple_tx_candidate,
-    wait_for_publication,
+    LostAnswer, SAFE_ABORT_DEPTH, TEST_RECIPIENT, mine_block, pending_transaction,
+    publish_simple_tx, setup_losing_first_publish_answer, setup_with_config,
+    setup_with_failing_signer, setup_without_automine, simple_tx_candidate, wait_for_publication,
 };
 use rstest::rstest;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// Returns a config with fast polling suitable for tests.
 fn fast_polling_config() -> TxManagerConfig {
@@ -116,6 +117,31 @@ async fn send_async_confirms_simple_value_transfer() {
         .expect("send_async should succeed");
 
     assert!(receipt.block_number.is_some(), "receipt should have a block number");
+}
+
+/// A send whose publish reaches the node but gets no answer follows the transaction to its
+/// receipt without a fee bump, and does not hand its nonce out again.
+#[rstest]
+#[case::transport_error(LostAnswer::TransportError)]
+#[case::timeout(LostAnswer::Never)]
+#[tokio::test]
+async fn send_confirms_when_the_publish_answer_is_lost(#[case] lost_answer: LostAnswer) {
+    let config = TxManagerConfig { network_timeout: Duration::from_secs(1), ..fast_send_config() };
+    let (manager, _anvil, publishes) = setup_losing_first_publish_answer(config, lost_answer).await;
+
+    let receipt =
+        tokio::time::timeout(Duration::from_secs(10), manager.send(simple_tx_candidate()))
+            .await
+            .expect("send should complete within 10 s")
+            .expect("a lost publish answer must not fail the send");
+
+    assert!(receipt.block_number.is_some(), "receipt should have a block number");
+    assert_eq!(publishes.load(Ordering::SeqCst), 1, "a lost answer must not trigger a fee bump");
+    assert_eq!(
+        manager.nonce_manager().next_nonce().await.unwrap().nonce(),
+        1,
+        "the nonce of the lost publish must not be reissued"
+    );
 }
 
 #[rstest]
@@ -232,7 +258,7 @@ async fn query_receipt_returns_none_when_not_enough_confirmations() {
 async fn wait_mined_returns_confirmed_receipt() {
     let (manager, _anvil) = setup_with_config(fast_polling_config()).await;
     let (tx_hash, send_state, _) = publish_simple_tx(&manager).await;
-    let closed = AtomicBool::new(false);
+    let closed = CancellationToken::new();
 
     let receipt = SimpleTxManager::<RootProvider>::wait_mined(
         &send_state,
@@ -252,7 +278,8 @@ async fn wait_mined_returns_confirmed_receipt() {
 async fn wait_mined_returns_none_on_shutdown() {
     let (manager, _anvil) = setup_with_config(unconfirmable_config()).await;
     let (tx_hash, send_state, _) = publish_simple_tx(&manager).await;
-    let closed = AtomicBool::new(true);
+    let closed = CancellationToken::new();
+    closed.cancel();
 
     let receipt = SimpleTxManager::<RootProvider>::wait_mined(
         &send_state,
@@ -273,7 +300,7 @@ async fn wait_mined_returns_none_on_shutdown() {
 async fn wait_for_tx_delivers_receipt() {
     let (manager, _anvil) = setup_with_config(fast_polling_config()).await;
     let (tx_hash, send_state, _) = publish_simple_tx(&manager).await;
-    let closed = Arc::new(AtomicBool::new(false));
+    let closed = CancellationToken::new();
     let (receipt_tx, mut receipt_rx) = mpsc::channel(1);
 
     let _handle = SimpleTxManager::<RootProvider>::wait_for_tx(
@@ -297,7 +324,8 @@ async fn wait_for_tx_delivers_receipt() {
 async fn wait_for_tx_closes_channel_on_shutdown() {
     let (manager, _anvil) = setup_with_config(unconfirmable_config()).await;
     let (tx_hash, send_state, _) = publish_simple_tx(&manager).await;
-    let closed = Arc::new(AtomicBool::new(true));
+    let closed = CancellationToken::new();
+    closed.cancel();
     let (receipt_tx, mut receipt_rx) = mpsc::channel(1);
 
     let _handle = SimpleTxManager::<RootProvider>::wait_for_tx(
@@ -321,7 +349,7 @@ async fn wait_for_tx_closes_channel_on_shutdown() {
 async fn wait_for_tx_does_not_panic_on_dropped_receiver() {
     let (manager, _anvil) = setup_with_config(fast_polling_config()).await;
     let (tx_hash, send_state, _) = publish_simple_tx(&manager).await;
-    let closed = Arc::new(AtomicBool::new(false));
+    let closed = CancellationToken::new();
     let (receipt_tx, receipt_rx) = mpsc::channel(1);
 
     let handle = SimpleTxManager::<RootProvider>::wait_for_tx(

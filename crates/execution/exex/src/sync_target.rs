@@ -13,8 +13,13 @@ use reth_trie::LazyTrieData;
 use tokio::sync::Notify;
 use tracing::debug;
 
-/// Maximum number of blocks to cache trie data for.
-const CACHE_CAPACITY: usize = 1024;
+/// Maximum number of blocks to cache trie data for: about 17 minutes of chain at 200ms blocks.
+///
+/// Blocks produced while the node is down are never cached, so after a restart the sync loop
+/// re-executes that gap while new notifications fill the cache. If the cache evicts entries
+/// before the loop reaches them, those blocks must also be re-executed and the loop may never
+/// catch up, so this bounds the outage the node can recover from on its own.
+const CACHE_CAPACITY: usize = 5_120;
 
 /// Cached trie data for a single block.
 #[derive(Debug)]
@@ -253,7 +258,7 @@ mod tests {
     use alloy_consensus::private::alloy_primitives::B256;
     use alloy_eips::{NumHash, eip1898::BlockWithParent};
     use reth_trie::{
-        ComputedTrieData, HashedPostStateSorted, LazyTrieData, updates::TrieUpdatesSorted,
+        HashedPostStateSorted, LazyTrieData, SortedTrieData, updates::TrieUpdatesSorted,
     };
 
     use super::*;
@@ -269,7 +274,7 @@ mod tests {
     fn dummy_cached_data(num: u64) -> CachedBlockTrieData {
         CachedBlockTrieData {
             block_with_parent: block_with_parent(num),
-            trie_data: LazyTrieData::ready(ComputedTrieData::new(
+            trie_data: LazyTrieData::ready(SortedTrieData::new(
                 Arc::new(HashedPostStateSorted::default()),
                 Arc::new(TrieUpdatesSorted::default()),
             )),

@@ -10,7 +10,7 @@ use alloy_eips::{
 use alloy_primitives::{Bloom, Log, logs_bloom};
 use alloy_rlp::{BufMut, Decodable, Encodable, length_of_length};
 
-use crate::{DepositReceipt, DepositReceiptWithBloom, OpTxType};
+use crate::{DepositReceipt, DepositReceiptWithBloom, OpTxType, TxBaseReceipt};
 
 /// Receipt envelope, as defined in [EIP-2718], modified for Base.
 ///
@@ -49,16 +49,17 @@ pub enum BaseReceiptEnvelope {
     /// [deposit]: https://specs.base.org/protocol/bridging/deposits
     #[cfg_attr(feature = "serde", serde(rename = "0x7e", alias = "0x7E"))]
     Deposit(ReceiptWithBloom<DepositReceipt>),
-    /// Receipt envelope with type flag 121, containing an [EIP-8130] Account
+    /// Receipt envelope with type flag 121, containing a Base transaction Account
     /// Abstraction receipt.
-    ///
-    /// [EIP-8130]: https://eips.ethereum.org/EIPS/eip-8130
     #[cfg_attr(feature = "serde", serde(rename = "0x79"))]
-    Eip8130(ReceiptWithBloom<Receipt<Log>>),
+    Base(ReceiptWithBloom<TxBaseReceipt>),
 }
 
 impl BaseReceiptEnvelope {
     /// Creates a new [`BaseReceiptEnvelope`] from the given parts.
+    ///
+    /// The deposit fields are only used for deposit receipts, and
+    /// `base_tx_committed_phases` only for Base transaction receipts.
     pub fn from_parts<'a>(
         status: bool,
         cumulative_gas_used: u64,
@@ -66,6 +67,7 @@ impl BaseReceiptEnvelope {
         tx_type: OpTxType,
         deposit_nonce: Option<u64>,
         deposit_receipt_version: Option<u64>,
+        base_tx_committed_phases: u64,
     ) -> Self {
         let logs = logs.into_iter().cloned().collect::<Vec<_>>();
         let logs_bloom = logs_bloom(&logs);
@@ -84,9 +86,10 @@ impl BaseReceiptEnvelope {
             OpTxType::Eip7702 => {
                 Self::Eip7702(ReceiptWithBloom { receipt: inner_receipt, logs_bloom })
             }
-            OpTxType::Eip8130 => {
-                Self::Eip8130(ReceiptWithBloom { receipt: inner_receipt, logs_bloom })
-            }
+            OpTxType::Base => Self::Base(ReceiptWithBloom {
+                receipt: TxBaseReceipt::new(inner_receipt, base_tx_committed_phases),
+                logs_bloom,
+            }),
             OpTxType::Deposit => {
                 let inner = DepositReceiptWithBloom {
                     receipt: DepositReceipt {
@@ -110,7 +113,7 @@ impl BaseReceiptEnvelope {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
-            Self::Eip8130(_) => OpTxType::Eip8130,
+            Self::Base(_) => OpTxType::Base,
             Self::Deposit(_) => OpTxType::Deposit,
         }
     }
@@ -143,11 +146,10 @@ impl BaseReceiptEnvelope {
     /// Return the receipt's bloom.
     pub const fn logs_bloom(&self) -> &Bloom {
         match self {
-            Self::Legacy(t)
-            | Self::Eip2930(t)
-            | Self::Eip1559(t)
-            | Self::Eip7702(t)
-            | Self::Eip8130(t) => &t.logs_bloom,
+            Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => {
+                &t.logs_bloom
+            }
+            Self::Base(t) => &t.logs_bloom,
             Self::Deposit(t) => &t.logs_bloom,
         }
     }
@@ -181,11 +183,8 @@ impl BaseReceiptEnvelope {
     /// Consumes the type and returns the underlying [`Receipt`].
     pub fn into_receipt(self) -> Receipt<Log> {
         match self {
-            Self::Legacy(t)
-            | Self::Eip2930(t)
-            | Self::Eip1559(t)
-            | Self::Eip7702(t)
-            | Self::Eip8130(t) => t.receipt,
+            Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => t.receipt,
+            Self::Base(t) => t.receipt.into_inner(),
             Self::Deposit(t) => t.receipt.into_inner(),
         }
     }
@@ -194,11 +193,10 @@ impl BaseReceiptEnvelope {
     /// receipt types may be added.
     pub const fn as_receipt(&self) -> Option<&Receipt<Log>> {
         match self {
-            Self::Legacy(t)
-            | Self::Eip2930(t)
-            | Self::Eip1559(t)
-            | Self::Eip7702(t)
-            | Self::Eip8130(t) => Some(&t.receipt),
+            Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => {
+                Some(&t.receipt)
+            }
+            Self::Base(t) => Some(&t.receipt.inner),
             Self::Deposit(t) => Some(&t.receipt.inner),
         }
     }
@@ -208,11 +206,8 @@ impl BaseReceiptEnvelope {
     /// Get the length of the inner receipt in the 2718 encoding.
     pub fn inner_length(&self) -> usize {
         match self {
-            Self::Legacy(t)
-            | Self::Eip2930(t)
-            | Self::Eip1559(t)
-            | Self::Eip7702(t)
-            | Self::Eip8130(t) => t.length(),
+            Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => t.length(),
+            Self::Base(t) => t.length(),
             Self::Deposit(t) => t.length(),
         }
     }
@@ -286,7 +281,7 @@ impl Typed2718 for BaseReceiptEnvelope {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
-            Self::Eip8130(_) => OpTxType::Eip8130,
+            Self::Base(_) => OpTxType::Base,
             Self::Deposit(_) => OpTxType::Deposit,
         };
         ty as u8
@@ -310,11 +305,10 @@ impl Encodable2718 for BaseReceiptEnvelope {
             Some(ty) => out.put_u8(ty),
         }
         match self {
-            Self::Legacy(t)
-            | Self::Eip2930(t)
-            | Self::Eip1559(t)
-            | Self::Eip7702(t)
-            | Self::Eip8130(t) => t.encode(out),
+            Self::Legacy(t) | Self::Eip2930(t) | Self::Eip1559(t) | Self::Eip7702(t) => {
+                t.encode(out)
+            }
+            Self::Base(t) => t.encode(out),
             Self::Deposit(t) => t.encode(out),
         }
     }
@@ -330,7 +324,7 @@ impl Decodable2718 for BaseReceiptEnvelope {
             OpTxType::Eip1559 => Ok(Self::Eip1559(Decodable::decode(buf)?)),
             OpTxType::Eip7702 => Ok(Self::Eip7702(Decodable::decode(buf)?)),
             OpTxType::Eip2930 => Ok(Self::Eip2930(Decodable::decode(buf)?)),
-            OpTxType::Eip8130 => Ok(Self::Eip8130(Decodable::decode(buf)?)),
+            OpTxType::Base => Ok(Self::Base(Decodable::decode(buf)?)),
             OpTxType::Deposit => Ok(Self::Deposit(Decodable::decode(buf)?)),
         }
     }
@@ -361,7 +355,7 @@ impl<'a> arbitrary::Arbitrary<'a> for BaseReceiptEnvelope {
             2 => Ok(Self::Eip1559(ReceiptWithBloom::arbitrary(u)?)),
             3 => Ok(Self::Eip7702(ReceiptWithBloom::arbitrary(u)?)),
             4 => Ok(Self::Deposit(DepositReceiptWithBloom::arbitrary(u)?)),
-            _ => Ok(Self::Eip8130(ReceiptWithBloom::arbitrary(u)?)),
+            _ => Ok(Self::Base(ReceiptWithBloom::arbitrary(u)?)),
         }
     }
 }
@@ -418,7 +412,7 @@ mod tests {
     #[test]
     fn legacy_receipt_from_parts() {
         let receipt =
-            BaseReceiptEnvelope::from_parts(true, 100, vec![], OpTxType::Legacy, None, None);
+            BaseReceiptEnvelope::from_parts(true, 100, vec![], OpTxType::Legacy, None, None, 0);
         assert!(receipt.status());
         assert_eq!(receipt.cumulative_gas_used(), 100);
         assert_eq!(receipt.logs().len(), 0);
@@ -427,8 +421,15 @@ mod tests {
 
     #[test]
     fn deposit_receipt_from_parts() {
-        let receipt =
-            BaseReceiptEnvelope::from_parts(true, 100, vec![], OpTxType::Deposit, Some(1), Some(2));
+        let receipt = BaseReceiptEnvelope::from_parts(
+            true,
+            100,
+            vec![],
+            OpTxType::Deposit,
+            Some(1),
+            Some(2),
+            0,
+        );
         assert!(receipt.status());
         assert_eq!(receipt.cumulative_gas_used(), 100);
         assert_eq!(receipt.logs().len(), 0);

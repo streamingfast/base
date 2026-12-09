@@ -35,7 +35,7 @@ use crate::{
 ///
 /// Generic over the engine backend `E`, defaulting to the in-memory [`ActionEngineClient`]. Use the
 /// default for deterministic protocol tests; use [`BuilderBackedEngineClient`](crate::BuilderBackedEngineClient)
-/// to drive the production Flashblocks builder.
+/// to drive the production Base payload builder.
 #[derive(Debug)]
 pub struct L2Sequencer<E: SequencerEngineBackend = ActionEngineClient> {
     head: L2BlockInfo,
@@ -281,6 +281,7 @@ impl<E: SequencerEngineBackend> L2Sequencer<E> {
             recovery_mode: RecoveryModeGuard::new(false),
             rollup_config: self.actor_rollup_config(),
             seal_offset: base_protocol::DEFAULT_SEAL_OFFSET,
+            schedule_delay: Duration::ZERO,
             unsafe_payload_gossip_client: ActionUnsafePayloadGossipClient,
             sealer: None,
             pending_stop: None,

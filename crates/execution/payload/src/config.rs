@@ -12,15 +12,14 @@ use reth_engine_tree::tree::instrumented_state::{InstrumentedStateProvider, Stat
 use reth_execution_cache::{
     CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider, ExecutionCache,
 };
-use reth_storage_api::{StateProvider, StateProviderBox};
+use reth_storage_api::{EvmStateProvider, EvmStateProviderBox, StateProvider};
 use revm::state::EvmState;
 use tracing::{debug, warn};
 
 use crate::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, MeteringProvider, NoopMeteringProvider,
     RejectionCache, ResourceMeteringError, ResourceMeteringMetrics, ResourceMeteringSchedule,
-    ResourceMeteringUsage, ResourceSample, ResourceThrottlingDecision, RestingPredicateMode,
-    SharedMeteringProvider,
+    ResourceMeteringUsage, ResourceSample, ResourceThrottlingDecision, SharedMeteringProvider,
 };
 
 /// Settings for the Base payload builder.
@@ -35,8 +34,8 @@ pub struct BaseBuilderConfig {
     /// Sequencer transactions always count toward the total; pool transactions that would push
     /// the block over the limit are skipped for this block.
     pub max_uncompressed_block_size: Option<u64>,
-    /// Whether to drop positively stale EIP-8130 transactions using their
-    /// captured authorization manifest before execution.
+    /// Whether to drop positively stale Base transactions using their
+    /// captured payer and expiry predicates before execution.
     pub manifest_precheck_enabled: bool,
     /// Hard cutoff on cumulative validity-predicate evaluation time per payload build.
     pub predicate_eval_hard_cutoff: Duration,
@@ -49,19 +48,15 @@ pub struct BaseBuilderConfig {
     ///
     /// Native payload jobs skip hashes already in this cache even if the
     /// transaction is re-gossiped into the pool. Nonce-lane descendants are
-    /// skipped for the current scan via `PayloadTransactions::mark_invalid`;
-    /// skipping those descendants across later jobs is Flashblocks-only.
+    /// skipped for the current scan via `PayloadTransactions::mark_invalid`.
     pub rejection_cache: RejectionCache,
     /// Whether to record per-call state fetch latency for the build loop.
     ///
-    /// Mirrors the Flashblocks builder: wraps the payload builder's state provider so account,
+    /// Wraps the payload builder's state provider so account,
     /// storage, and code reads are timed under `sync.state_provider` with a `builder` source
     /// label. Adds overhead to every state read, so it follows reth's
     /// `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
-    /// Whether validity transactions whose predicate was found unsatisfied in an earlier block skip
-    /// evaluation until a state change wakes them. Applies from Denim onward.
-    pub resting_predicate_mode: RestingPredicateMode,
 }
 
 impl Default for BaseBuilderConfig {
@@ -76,7 +71,6 @@ impl Default for BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
-            resting_predicate_mode: RestingPredicateMode::Off,
         }
     }
 }
@@ -98,15 +92,7 @@ impl BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
-            resting_predicate_mode: RestingPredicateMode::Off,
         }
-    }
-
-    /// Sets the mode for validity transactions resting from an earlier block.
-    #[must_use]
-    pub const fn with_resting_predicate_mode(mut self, mode: RestingPredicateMode) -> Self {
-        self.resting_predicate_mode = mode;
-        self
     }
 
     /// Sets whether build-loop state reads are timed.
@@ -270,7 +256,7 @@ impl ResourceMeteringConfig {
         if !self.is_active() {
             return ResourceThrottlingDecision::Allow(ResourceMeteringUsage::zero(0));
         }
-        let sample = ResourceSample::from_execution(gas_used, state, simulated);
+        let sample = ResourceSample::from_execution(gas_used, state, simulated, &self.schedule);
         let decision = self.schedule.decide_sample(&sample, cumulative);
         self.record_decision(tx_hash, &decision);
         decision
@@ -290,7 +276,8 @@ impl ResourceMeteringConfig {
             return None;
         }
         let simulated = self.simulated_sample(tx_hash);
-        let sample = ResourceSample::from_execution(gas_used, state, simulated.as_ref());
+        let sample =
+            ResourceSample::from_execution(gas_used, state, simulated.as_ref(), &self.schedule);
         self.schedule.evaluate(sample.gas_used, &sample.operations).map_or_else(
             |_| {
                 self.record_decision(tx_hash, &ResourceThrottlingDecision::CalculationFailed);
@@ -462,7 +449,7 @@ impl GasLimitConfig {
 /// Both Base payload builders compose the same stack, so it is constructed here to keep them
 /// from drifting apart.
 pub struct BuilderStateProvider {
-    provider: StateProviderBox,
+    provider: EvmStateProviderBox,
     stats: Option<Arc<StateProviderStats>>,
 }
 
@@ -484,7 +471,7 @@ impl BuilderStateProvider {
     where
         S: StateProvider + Send + 'static,
     {
-        let mut provider: StateProviderBox = Box::new(state_provider);
+        let mut provider: EvmStateProviderBox = Box::new(state_provider.into_evm_state_provider());
         if let Some(cache) = execution_cache {
             provider = Box::new(CachedStateProvider::new(
                 provider,
@@ -511,12 +498,12 @@ impl BuilderStateProvider {
     }
 
     /// Borrows the composed provider.
-    pub fn provider(&self) -> &dyn StateProvider {
+    pub fn provider(&self) -> &dyn EvmStateProvider {
         self.provider.as_ref()
     }
 
     /// Consumes the wrapper, yielding the composed provider.
-    pub fn into_provider(self) -> StateProviderBox {
+    pub fn into_provider(self) -> EvmStateProviderBox {
         self.provider
     }
 }
@@ -639,8 +626,8 @@ mod tests {
     struct MapProvider(std::sync::Mutex<std::collections::HashMap<TxHash, MeterBundleResponse>>);
 
     impl MeteringProvider for MapProvider {
-        fn get(&self, tx_hash: &TxHash) -> Option<MeterBundleResponse> {
-            self.0.lock().unwrap().get(tx_hash).cloned()
+        fn get(&self, tx_hash: &TxHash) -> Option<Arc<MeterBundleResponse>> {
+            self.0.lock().unwrap().get(tx_hash).cloned().map(Arc::new)
         }
     }
 

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 # workspace
+base-common-blobs.workspace = true
 base-common-genesis.workspace = true
 
 # alloy
@@ -52,7 +53,6 @@ proptest.workspace = true
 criterion.workspace = true
 serde_json.workspace = true
 iai-callgrind.workspace = true
-base-common-chains.workspace = true
 base-common-rpc-types.workspace = true
 brotli = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["full"] }
@@ -91,6 +91,7 @@ std = [
 	"alloy-rlp/std",
 	"alloy-rpc-types-engine/std",
 	"alloy-rpc-types-eth/std",
+	"base-common-blobs/std",
 	"base-common-consensus/std",
 	"base-common-genesis/std",
 	"base-common-rpc-types-engine/std",

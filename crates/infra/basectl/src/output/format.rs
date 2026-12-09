@@ -44,10 +44,6 @@ pub const COLOR_ROW_HIGHLIGHTED: Color = Color::Rgb(40, 40, 60);
 pub const COLOR_GROWTH: Color = Color::Rgb(255, 180, 100);
 /// Color for DA burn rate indicators.
 pub const COLOR_BURN: Color = Color::Rgb(100, 200, 100);
-/// Color for gas target markers.
-pub const COLOR_TARGET: Color = Color::Rgb(255, 200, 100);
-/// Color for gas bar fill below target.
-pub const COLOR_GAS_FILL: Color = Color::Rgb(100, 180, 255);
 
 const BACKLOG_THRESHOLDS: &[(u64, Color)] = &[
     (5_000_000, Color::Rgb(100, 200, 100)),
@@ -59,9 +55,6 @@ const BACKLOG_THRESHOLDS: &[(u64, Color)] = &[
 ];
 
 const TARGET_USAGE_MAX: f64 = 1.5;
-
-const FLASHBLOCK_TARGET_MS: i64 = 200;
-const FLASHBLOCK_TOLERANCE_MS: i64 = 50;
 
 /// Formatting and color helpers for basectl output rendering.
 #[derive(Debug)]
@@ -120,10 +113,18 @@ impl Format {
         }
     }
 
-    /// Formats a wei value as gwei with appropriate precision.
-    pub fn gwei(wei: u128) -> String {
-        let gwei = wei as f64 / 1_000_000_000.0;
-        if gwei >= 1.0 { format!("{gwei:.2} gwei") } else { format!("{gwei:.4} gwei") }
+    /// Formats a per-gas fee in the largest unit (gwei, mwei, or wei) that keeps it at
+    /// least 1, so fees near Base's 5 mwei minimum still show block-to-block changes.
+    pub fn fee_per_gas(wei: u128) -> String {
+        const GWEI: u128 = 1_000_000_000;
+        const MWEI: u128 = 1_000_000;
+        if wei >= GWEI {
+            format!("{:.2} gwei", wei as f64 / GWEI as f64)
+        } else if wei >= MWEI {
+            format!("{:.4} mwei", wei as f64 / MWEI as f64)
+        } else {
+            format!("{wei} wei")
+        }
     }
 
     /// Returns a color indicating backlog severity based on byte count.
@@ -137,18 +138,6 @@ impl Format {
     /// Returns a unique color for the given block number.
     pub const fn block_color(block_number: u64) -> Color {
         BLOCK_COLORS[(block_number as usize) % BLOCK_COLORS.len()]
-    }
-
-    /// Returns a brightened version of the block color for emphasis.
-    pub const fn block_color_bright(block_number: u64) -> Color {
-        let Color::Rgb(r, g, b) = BLOCK_COLORS[(block_number as usize) % BLOCK_COLORS.len()] else {
-            unreachable!()
-        };
-        Color::Rgb(
-            r.saturating_add((255 - r) / 2),
-            g.saturating_add((255 - g) / 2),
-            b.saturating_add((255 - b) / 2),
-        )
     }
 
     /// Returns a color representing how close usage is to the target (blue to red).
@@ -169,23 +158,6 @@ impl Format {
         )
     }
 
-    /// Returns a color indicating how close a time delta is to the 200ms target.
-    pub fn time_diff_color(ms: i64) -> Color {
-        let target = FLASHBLOCK_TARGET_MS;
-        let tol = FLASHBLOCK_TOLERANCE_MS;
-        if (target - tol..=target + tol).contains(&ms) {
-            Color::Green
-        } else if (target - 2 * tol..target - tol).contains(&ms) {
-            Color::Blue
-        } else if ms < target - 2 * tol {
-            Color::Magenta
-        } else if (target + tol..target + 2 * tol).contains(&ms) {
-            Color::Yellow
-        } else {
-            Color::Red
-        }
-    }
-
     /// Formats a Unix timestamp (seconds since epoch) as `YYYY-MM-DD HH:MM:SS UTC`.
     ///
     /// Falls back to the raw seconds string when the timestamp is out of range.
@@ -194,5 +166,18 @@ impl Format {
             .ok()
             .and_then(|s| DateTime::from_timestamp(s, 0))
             .map_or_else(|| secs.to_string(), |t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Format;
+
+    #[test]
+    fn fee_per_gas_picks_largest_unit_at_least_one() {
+        assert_eq!(Format::fee_per_gas(2_500_000_000), "2.50 gwei");
+        assert_eq!(Format::fee_per_gas(5_000_000), "5.0000 mwei");
+        assert_eq!(Format::fee_per_gas(5_012_345), "5.0123 mwei");
+        assert_eq!(Format::fee_per_gas(999_999), "999999 wei");
     }
 }

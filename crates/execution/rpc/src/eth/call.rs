@@ -11,14 +11,14 @@ use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
     state::EvmOverrides,
 };
-use base_common_chains::BaseUpgrade;
+use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::{BaseNextBlockEnvAttributes, BasePendingForecast};
-use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks, Hardforks};
+use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, HaltReasonFor, execute::BlockBuilder};
 use reth_primitives_traits::SealedHeader;
-use reth_revm::{cancelled::CancelOnDrop, database::StateProviderDatabase, db::State};
+use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcBlock, RpcConvert,
@@ -32,6 +32,8 @@ use reth_rpc_eth_types::{
     error::{AsEthApiError, FromEthApiError},
     simulate::{self, EthSimulateError},
 };
+use reth_storage_api::StateProvider;
+use reth_tasks::CancelOnDrop;
 use revm::{
     context::Block,
     context_interface::{Cfg, result::ResultAndState},
@@ -70,7 +72,8 @@ where
             return Err(EthApiError::InvalidParams(String::from("calls are empty.")).into());
         }
 
-        let _permit = self.acquire_owned_blocking_io().await;
+        let permit =
+            self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
 
         let base_block = self
             .recovered_block(block)
@@ -80,16 +83,20 @@ where
         let max_simulate_blocks = self.max_simulate_blocks();
 
         self.spawn_with_state_at_block(block, move |this, db| {
+            let _permit = permit;
             let state_provider = db.database.0.0;
             let mut db = State::builder()
-                .with_database(StateProviderDatabase::new(&state_provider))
+                .with_database(StateProviderDatabase::new(
+                    (&state_provider).into_evm_state_provider(),
+                ))
                 .with_bundle_update()
                 .build();
             let mut parent = parent;
 
             let chain_spec = this.provider().chain_spec();
             let genesis = chain_spec.genesis_header();
-            let denim_timestamp = chain_spec.fork(BaseUpgrade::Denim).as_timestamp();
+            let denim_timestamp =
+                chain_spec.feature_activation_timestamp(BaseFeature::SubsecondBlocks);
 
             // Validate block ordering and fill gaps with empty blocks so every entry has an
             // explicit `number` and `time` override and the chain is contiguous (see the
@@ -137,6 +144,12 @@ where
                     // If not explicitly required, we disable nonce check <https://github.com/paradigmxyz/reth/issues/16108>
                     evm_env.cfg_env.disable_nonce_check = true;
                     evm_env.cfg_env.disable_base_fee = true;
+                    // Like `eth_call`, an unvalidated simulation bills nothing, so gas-limit
+                    // billing (`BaseFeature::GasLimitBilling`) leaves `gasUsed` metered and a
+                    // call without `gas` does not consume the block's remaining gas or the
+                    // request-wide `--rpc.gascap` budget. `validation=true` keeps fee charging
+                    // on and reports what a receipt would.
+                    evm_env.cfg_env.disable_fee_charge = true;
                     evm_env.block_env.inner_mut().basefee = 0;
                 }
 
@@ -275,7 +288,7 @@ where
                 forecast
                     .state_overrides(
                         this.provider().chain_spec().as_ref(),
-                        StateProviderDatabase::new(&state),
+                        StateProviderDatabase::new((&state).into_evm_state_provider()),
                         overrides,
                     )
                     .map_err(RethError::other)
@@ -283,7 +296,13 @@ where
             } else {
                 overrides
             };
-            EstimateCall::estimate_gas_with(&this, evm_env, request, state, overrides)
+            EstimateCall::estimate_gas_with(
+                &this,
+                evm_env,
+                request,
+                state.into_evm_state_provider(),
+                overrides,
+            )
         })
         .await
     }
@@ -305,11 +324,14 @@ where
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<ResultAndState<HaltReasonFor<Self::Evm>>, Self::Error> {
+        let permit =
+            self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
         let guard = CancelOnDrop::default();
         let cancel = guard.clone();
         let (evm_env, at, forecast) = BasePendingForecast::evm_env_at(self, at).await?;
         let result = self
             .spawn_with_state_at_block(at, move |this, mut db| {
+                let _permit = permit;
                 if cancel.is_cancelled() {
                     return Err(EthApiError::InternalEthError.into());
                 }
@@ -480,8 +502,17 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_consensus::Header;
+    use base_common_chains::BaseUpgrade;
+    use base_execution_chainspec::BaseChainSpecBuilder;
+    use reth_chainspec::ForkCondition;
 
     use super::*;
+
+    fn denim_spec() -> BaseChainSpec {
+        BaseChainSpecBuilder::base_mainnet()
+            .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(10))
+            .build()
+    }
 
     #[test]
     fn sanitize_base_chain_uses_denim_schedule() {
@@ -500,6 +531,8 @@ mod tests {
 
     #[test]
     fn sanitize_base_chain_accepts_repeated_timestamp_after_denim() {
+        let chain_spec = denim_spec();
+        let timestamp = chain_spec.feature_activation_timestamp(BaseFeature::SubsecondBlocks);
         let parent =
             SealedHeader::seal_slow(Header { number: 5, timestamp: 10, ..Default::default() });
         let blocks = vec![SimBlock::<()> {
@@ -507,7 +540,7 @@ mod tests {
             ..Default::default()
         }];
 
-        assert!(sanitize_base_chain(blocks, &parent, 0, 0, Some(10), 256).is_ok());
+        assert!(sanitize_base_chain(blocks, &parent, 0, 0, timestamp, 256).is_ok());
     }
 
     #[test]
@@ -520,6 +553,24 @@ mod tests {
         }];
 
         assert!(sanitize_base_chain(blocks, &parent, 0, 0, Some(10), 256).is_err());
+    }
+
+    #[test]
+    fn sanitize_base_chain_requires_timestamp_schedule_for_repeated_timestamps() {
+        let parent =
+            SealedHeader::seal_slow(Header { number: 5, timestamp: 10, ..Default::default() });
+        for condition in [ForkCondition::Never, ForkCondition::Block(0)] {
+            let chain_spec = BaseChainSpecBuilder::base_mainnet()
+                .with_fork(BaseUpgrade::Denim, condition)
+                .build();
+            let blocks = vec![SimBlock::<()> {
+                block_overrides: Some(BlockOverrides { time: Some(10), ..Default::default() }),
+                ..Default::default()
+            }];
+
+            let timestamp = chain_spec.feature_activation_timestamp(BaseFeature::SubsecondBlocks);
+            assert!(sanitize_base_chain(blocks, &parent, 0, 0, timestamp, 256).is_err());
+        }
     }
 
     #[test]

@@ -44,16 +44,16 @@ use base_common_rpc_types::BaseTransactionRequest;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_payload_builder::BasePayloadBuilderAttributes;
+use base_firehose_tests::BaseFirehoseCapture;
 use base_node_runner::test_utils::{
     BLOCK_BUILD_DELAY_MS, BLOCK_TIME_SECONDS, GAS_LIMIT, L1_BLOCK_INFO_DEPOSIT_TX, LocalNode,
     NODE_STARTUP_DELAY_MS,
 };
-use base_firehose_tests::BaseFirehoseCapture;
 use base_test_utils::{Account, DEVNET_CHAIN_ID, build_test_genesis};
+use eyre::{Result, eyre};
 use firehose_tracer::pb::sf::ethereum::r#type::v2::{
     balance_change::Reason, transaction_trace::Type as TrxType,
 };
-use eyre::{Result, eyre};
 use reth_chainspec::EthChainSpec;
 use reth_provider::ChainSpecProvider;
 use tokio::time::sleep;
@@ -101,8 +101,8 @@ async fn built_and_validated_blocks_emit_firehose_blocks() -> Result<()> {
     // Two nodes on the same genesis: the sequencer builds payloads from attributes alone, which
     // the payload builder traces; the follower executes them via `engine_newPayload`, which the
     // engine traces.
-    let sequencer = LocalNode::new(vec![], chain_spec.clone()).await?;
-    let follower = LocalNode::new(vec![], chain_spec.clone()).await?;
+    let sequencer = LocalNode::new(vec![], chain_spec.clone(), None, None).await?;
+    let follower = LocalNode::new(vec![], chain_spec.clone(), None, None).await?;
     sleep(Duration::from_millis(NODE_STARTUP_DELAY_MS)).await;
 
     let seq_engine = sequencer.engine_api()?;
@@ -241,8 +241,8 @@ async fn built_and_validated_blocks_emit_firehose_blocks() -> Result<()> {
             .iter()
             .flat_map(|call| &call.balance_changes)
             .filter(|change| {
-                change.reason == Reason::RewardTransactionFee as i32 &&
-                    Address::from_slice(&change.address) == Predeploys::BASE_FEE_VAULT
+                change.reason == Reason::RewardTransactionFee as i32
+                    && Address::from_slice(&change.address) == Predeploys::BASE_FEE_VAULT
             })
             .collect();
         assert_eq!(

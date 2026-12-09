@@ -8,13 +8,14 @@ use std::{
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_engine::JwtSecret;
 use alloy_rpc_types_eth::SyncStatus as EthSyncStatus;
-use base_common_genesis::{BaseUpgrade, RollupConfig, SystemConfig};
+use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, SystemConfig};
 use base_common_network::Base;
 use base_consensus_node::StandalonePrefund;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::ValiditySignatureMode;
 use eyre::{Result, WrapErr, ensure};
 use reth_ethereum_forks::ForkCondition;
+use reth_primitives_traits::SealedHeader;
 use url::Url;
 
 use super::{
@@ -28,16 +29,6 @@ use crate::{DevnetBlockInterval, DevnetSnapshotConfig};
 const SNAPSHOT_STARTUP_LEAD: Duration = Duration::from_secs(30);
 const SNAPSHOT_EL_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_ADVANCE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Keeps Reth's default 16-block persistence-backpressure window equivalent in wall-clock time.
-/// At a 200ms cadence, 160 blocks provide the same 32 seconds of persistence headroom as 16
-/// two-second blocks instead of stalling Engine API intake after only 3.2 seconds.
-const fn snapshot_persistence_backpressure_threshold(interval: DevnetBlockInterval) -> u64 {
-    match interval {
-        DevnetBlockInterval::TwoSeconds => 16,
-        DevnetBlockInterval::TwoHundredMilliseconds => 160,
-    }
-}
 
 /// Configuration for an L1-free snapshot-backed L2 stack.
 #[derive(Debug, Clone)]
@@ -54,7 +45,7 @@ pub struct SnapshotL2Stack {
     builder: InProcessBuilder,
     boundary: SnapshotBoundary,
     standalone_consensus: Option<InProcessStandaloneSequencer>,
-    client: InProcessClient,
+    client: Option<InProcessClient>,
     follow_consensus: Option<InProcessFollowConsensus>,
     follow_config: Option<InProcessFollowConsensusConfig>,
     block_interval: DevnetBlockInterval,
@@ -92,6 +83,7 @@ impl SnapshotL2Stack {
 
         let builder = InProcessBuilder::start(InProcessBuilderConfig {
             runtime: InProcessNodeRuntime::Host,
+            engine_sharing: config.snapshot.builder_engine,
             chain_spec: Arc::clone(&chain_spec),
             datadir: Some(config.snapshot.builder_datadir),
             jwt_secret,
@@ -99,16 +91,13 @@ impl SnapshotL2Stack {
             ws_port: container.and_then(|value| value.builder_ws_port),
             auth_port: container.and_then(|value| value.builder_auth_port),
             p2p_port: container.and_then(|value| value.builder_p2p_port),
-            flashblocks_port: container.and_then(|value| value.builder_flashblocks_port),
             metrics_port: None,
-            block_time: block_interval.duration(),
-            payload_builder_cutover: block_interval == DevnetBlockInterval::TwoHundredMilliseconds,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
             persistence_threshold: Some(0),
-            persistence_backpressure_threshold: Some(snapshot_persistence_backpressure_threshold(
-                block_interval,
-            )),
+            persistence_backpressure_threshold: Some(
+                block_interval.snapshot_persistence_backpressure_threshold(),
+            ),
             txpool_max_transactions: Some(150_000),
             txpool_max_size_mb: Some(1_024),
             txpool_max_account_slots: Some(1_024),
@@ -140,15 +129,22 @@ impl SnapshotL2Stack {
             first_block_timestamp,
             block_interval,
         )?);
+        // The builder starts before the boundary is known; the client validates the produced range,
+        // so it needs the execution schedule anchored like the rollup config.
+        let client_chain_spec = Arc::new(Self::anchored_chain_spec(
+            (*chain.chain_spec).clone(),
+            boundary.head.number,
+            first_block_timestamp,
+            block_interval,
+        )?);
 
-        let client = InProcessClient::start(InProcessClientConfig {
+        let builder_rpc_url = builder.rpc_url()?.to_string();
+        let client_config = config.snapshot.client_datadir.map(|datadir| InProcessClientConfig {
             runtime: InProcessNodeRuntime::Host,
-            chain_spec: ChainSpecSource::Parsed(chain_spec),
-            datadir: Some(config.snapshot.client_datadir),
+            chain_spec: ChainSpecSource::Parsed(client_chain_spec),
+            datadir: Some(datadir),
             jwt_secret,
-            builder_rpc_url: builder.rpc_url()?.to_string(),
-            // Snapshot validation replays canonical payloads only after sequencing finishes.
-            builder_flashblocks_url: None,
+            builder_rpc_url,
             builder_p2p_enode: builder.p2p_enode(),
             http_port: container.and_then(|value| value.client_http_port),
             ws_port: container.and_then(|value| value.client_ws_port),
@@ -156,36 +152,46 @@ impl SnapshotL2Stack {
             p2p_port: container.and_then(|value| value.client_p2p_port),
             metrics_port: None,
             persistence_threshold: Some(0),
-            persistence_backpressure_threshold: Some(snapshot_persistence_backpressure_threshold(
-                block_interval,
-            )),
+            persistence_backpressure_threshold: Some(
+                block_interval.snapshot_persistence_backpressure_threshold(),
+            ),
+            state_root_task_compare_updates: false,
             tx_forwarding_config: None,
             upgrade_signal: None,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
-        })
-        .await
-        .wrap_err("failed to start snapshot client")?;
-        tokio::try_join!(
-            Self::wait_for_el_ready(builder.rpc_url()?, SNAPSHOT_EL_READY_TIMEOUT),
-            Self::wait_for_el_ready(client.rpc_url()?, SNAPSHOT_EL_READY_TIMEOUT),
-        )?;
+        });
+        let client = match client_config {
+            Some(client_config) => Some(
+                InProcessClient::start(client_config)
+                    .await
+                    .wrap_err("failed to start snapshot client")?,
+            ),
+            None => None,
+        };
+        Self::wait_for_el_ready(builder.rpc_url()?, SNAPSHOT_EL_READY_TIMEOUT).await?;
+        if let Some(client) = &client {
+            Self::wait_for_el_ready(client.rpc_url()?, SNAPSHOT_EL_READY_TIMEOUT).await?;
+        }
         Self::ensure_schedule_anchor_is_future(first_block_timestamp, SystemTime::now())?;
 
         let unused_l1_url = Url::parse("http://127.0.0.1:1").expect("valid unused L1 URL");
-        let follow_config = InProcessFollowConsensusConfig {
-            rollup_config: rollup_config.as_ref().clone(),
-            jwt_secret,
-            l1_rpc_url: unused_l1_url,
-            local_l2_rpc_url: client.rpc_url()?,
-            source_l2_rpc_url: builder.rpc_url()?,
-            l2_engine_url: client.engine_url()?,
-            rpc_port: container.and_then(|value| value.client_consensus_rpc_port),
-            // Keep catch-up observable by the per-block Prometheus scraper. This does not alter
-            // measured execution latency; it only prevents multiple canonical inserts between
-            // scrapes while the validator processes the already-produced range.
-            insert_delay: Duration::from_millis(100),
-            upgrade_signal: None,
+        let follow_config = match &client {
+            Some(client) => Some(InProcessFollowConsensusConfig {
+                rollup_config: rollup_config.as_ref().clone(),
+                jwt_secret,
+                l1_rpc_url: unused_l1_url,
+                local_l2_rpc_url: client.rpc_url()?,
+                source_l2_rpc_url: builder.rpc_url()?,
+                l2_engine_url: client.engine_url()?,
+                rpc_port: container.and_then(|value| value.client_consensus_rpc_port),
+                // Keep catch-up observable by the per-block Prometheus scraper. This does not
+                // alter measured execution latency; it only prevents multiple canonical inserts
+                // between scrapes while the validator processes the already-produced range.
+                insert_delay: Duration::from_millis(100),
+                upgrade_signal: None,
+            }),
+            None => None,
         };
         let mut standalone_consensus =
             InProcessStandaloneSequencer::start(InProcessStandaloneSequencerConfig {
@@ -195,6 +201,7 @@ impl SnapshotL2Stack {
                 l1_info: boundary.l1_info,
                 system_config,
                 prefund,
+                schedule_delay: Duration::ZERO,
             })
             .await
             .wrap_err("failed to start snapshot standalone consensus")?;
@@ -219,7 +226,7 @@ impl SnapshotL2Stack {
             standalone_consensus: Some(standalone_consensus),
             client,
             follow_consensus: None,
-            follow_config: Some(follow_config),
+            follow_config,
             block_interval,
             block_gas_limit,
             rollup_config: canonical_rollup_config,
@@ -255,7 +262,7 @@ impl SnapshotL2Stack {
     pub async fn wait_for_validator(&self) -> Result<()> {
         let target =
             RootProvider::<Base>::new_http(self.builder.rpc_url()?).get_block_number().await?;
-        Self::wait_for_block(self.client.rpc_url()?, target, Duration::from_secs(30))
+        Self::wait_for_block(self.client()?.rpc_url()?, target, Duration::from_secs(30))
             .await
             .wrap_err("snapshot validator did not catch up to the sequencer")
     }
@@ -275,7 +282,10 @@ impl SnapshotL2Stack {
             .ok_or_else(|| eyre::eyre!("snapshot boundary block number overflow"))?;
         if block_interval == DevnetBlockInterval::TwoSeconds {
             ensure!(
-                !config.is_denim_active(config.l2_block_timestamp(boundary_number)),
+                !config.is_feature_active_cascading(
+                    BaseFeature::SubsecondBlocks,
+                    config.l2_block_timestamp(boundary_number)
+                ),
                 "two-second snapshot continuation requires a pre-Denim snapshot head"
             );
         }
@@ -322,6 +332,49 @@ impl SnapshotL2Stack {
         };
         chain_spec.set_fork(BaseUpgrade::Denim, denim);
         chain_spec
+    }
+
+    /// Builds the execution chain specification that validates a local snapshot continuation.
+    ///
+    /// [`Self::chain_spec`] only moves Denim, but the execution layer counts its block timestamp
+    /// schedule from the genesis header timestamp. At the 200ms cadence this shifts that
+    /// timestamp like [`Self::anchored_rollup_config`] shifts `genesis.l2_time`, so both layers
+    /// expect the first local block at the anchor. The genesis hash is kept: a restored datadir
+    /// must still match it, and the timestamp schedule is the only reader of this field.
+    pub fn anchored_chain_spec(
+        chain_spec: BaseChainSpec,
+        boundary_number: u64,
+        first_block_timestamp: u64,
+        block_interval: DevnetBlockInterval,
+    ) -> Result<BaseChainSpec> {
+        let mut chain_spec = Self::chain_spec(chain_spec, first_block_timestamp, block_interval);
+        if block_interval == DevnetBlockInterval::TwoSeconds {
+            return Ok(chain_spec);
+        }
+        let first_block_number = boundary_number
+            .checked_add(1)
+            .ok_or_else(|| eyre::eyre!("snapshot boundary block number overflow"))?;
+        let genesis = &chain_spec.inner.genesis_header;
+        let legacy_block_time = chain_spec
+            .block_time
+            .ok_or_else(|| eyre::eyre!("chain spec has no legacy block time"))?;
+        let legacy_elapsed = first_block_number
+            .checked_sub(genesis.number)
+            .and_then(|blocks| blocks.checked_mul(legacy_block_time))
+            .ok_or_else(|| eyre::eyre!("snapshot boundary predates the chain spec genesis"))?;
+        let mut header = genesis.header().clone();
+        header.timestamp = first_block_timestamp
+            .checked_sub(legacy_elapsed)
+            .ok_or_else(|| eyre::eyre!("snapshot is too far ahead to anchor locally"))?;
+        chain_spec.inner.genesis_header = SealedHeader::new(header, genesis.hash());
+        let planned = chain_spec
+            .denim_timestamp_schedule()?
+            .map(|schedule| schedule.block_timestamp_parts(first_block_number));
+        ensure!(
+            planned == Some((first_block_timestamp, 0)),
+            "failed to anchor the execution schedule at the first local snapshot descendant"
+        );
+        Ok(chain_spec)
     }
 
     /// Applies local snapshot overrides to the recovered system configuration.
@@ -421,7 +474,7 @@ impl SnapshotL2Stack {
 
     /// Returns the client RPC URL.
     pub fn client_rpc_url(&self) -> Result<Url> {
-        self.client.rpc_url()
+        self.client()?.rpc_url()
     }
 
     /// Returns the builder Prometheus metrics URL.
@@ -431,12 +484,7 @@ impl SnapshotL2Stack {
 
     /// Returns the client Prometheus metrics URL.
     pub fn client_metrics_url(&self) -> Result<Url> {
-        self.client.metrics_url()
-    }
-
-    /// Returns the builder Flashblocks WebSocket URL.
-    pub fn builder_flashblocks_url(&self) -> Result<Url> {
-        Url::parse(&self.builder.flashblocks_url()).wrap_err("invalid builder Flashblocks URL")
+        self.client()?.metrics_url()
     }
 
     /// Reads the builder's current head using the same boundary decoder as startup preflight.
@@ -450,14 +498,8 @@ impl SnapshotL2Stack {
         .await
     }
 
-    /// Verifies both ELs currently report the same block number.
-    pub async fn ensure_heads_match(&self) -> Result<()> {
-        let builder = RootProvider::<Base>::new_http(self.builder.rpc_url()?);
-        let client = RootProvider::<Base>::new_http(self.client.rpc_url()?);
-        let (builder_head, client_head) =
-            tokio::try_join!(builder.get_block_number(), client.get_block_number())?;
-        ensure!(builder_head == client_head, "builder head {builder_head} != client {client_head}");
-        Ok(())
+    fn client(&self) -> Result<&InProcessClient> {
+        self.client.as_ref().ok_or_else(|| eyre::eyre!("snapshot stack has no follow client"))
     }
 
     /// Gracefully stops consensus tasks before dropping their execution nodes.
@@ -468,7 +510,9 @@ impl SnapshotL2Stack {
         if let Some(consensus) = self.follow_consensus.take() {
             consensus.shutdown().await;
         }
-        tokio::try_join!(self.builder.shutdown(), self.client.shutdown())?;
+        tokio::try_join!(self.builder.shutdown(), async {
+            if let Some(client) = self.client { client.shutdown().await } else { Ok(()) }
+        })?;
         Ok(())
     }
 }
@@ -480,21 +524,18 @@ mod tests {
     use base_execution_chainspec::BaseChainSpec;
     use reth_ethereum_forks::ForkCondition;
 
-    use super::{
-        SNAPSHOT_STARTUP_LEAD, SnapshotL2Stack, snapshot_persistence_backpressure_threshold,
-    };
+    use super::{SNAPSHOT_STARTUP_LEAD, SnapshotL2Stack};
     use crate::DevnetBlockInterval;
 
     #[test]
     fn persistence_backpressure_window_scales_with_cadence() {
         assert_eq!(
-            snapshot_persistence_backpressure_threshold(DevnetBlockInterval::TwoSeconds),
+            DevnetBlockInterval::TwoSeconds.snapshot_persistence_backpressure_threshold(),
             16
         );
         assert_eq!(
-            snapshot_persistence_backpressure_threshold(
-                DevnetBlockInterval::TwoHundredMilliseconds
-            ),
+            DevnetBlockInterval::TwoHundredMilliseconds
+                .snapshot_persistence_backpressure_threshold(),
             160
         );
     }
@@ -578,6 +619,39 @@ mod tests {
         assert!(!chain_spec.is_denim_active_at_timestamp(activation - 1));
         assert!(chain_spec.is_denim_active_at_timestamp(activation));
         assert_eq!(chain_spec.fork(BaseUpgrade::Denim), ForkCondition::Timestamp(activation));
+    }
+
+    /// Mainnet block 62,736,129 anchored at 2026-11-27T19:32:28Z: before anchoring the genesis
+    /// timestamp, the execution layer expected 1,797,453,314 and rejected every replayed block.
+    #[test]
+    fn subsecond_cl_and_el_agree_on_every_local_block_timestamp() {
+        let (boundary, anchor) = (62_736_128, 1_795_807_948);
+        let rollup = SnapshotL2Stack::anchored_rollup_config(
+            ChainConfig::mainnet().rollup_config(),
+            boundary,
+            anchor,
+            DevnetBlockInterval::TwoHundredMilliseconds,
+        )
+        .unwrap();
+        let chain_spec = SnapshotL2Stack::anchored_chain_spec(
+            BaseChainSpec::mainnet(),
+            boundary,
+            anchor,
+            DevnetBlockInterval::TwoHundredMilliseconds,
+        )
+        .unwrap();
+        let schedule = chain_spec.denim_timestamp_schedule().unwrap().unwrap();
+
+        assert_eq!(chain_spec.genesis_hash(), BaseChainSpec::mainnet().genesis_hash());
+        assert!(!schedule.is_subsecond_active_at_block(boundary));
+        for number in boundary + 1..boundary + 12 {
+            assert!(schedule.is_subsecond_active_at_block(number));
+            assert_eq!(
+                schedule.block_timestamp_parts(number),
+                rollup.l2_block_timestamp_parts(number)
+            );
+        }
+        assert_eq!(schedule.block_timestamp_parts(boundary + 1), (anchor, 0));
     }
 
     #[test]

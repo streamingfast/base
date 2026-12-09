@@ -10,7 +10,7 @@ use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::PayloadAttributes;
 use async_trait::async_trait;
 use base_common_consensus::Predeploys;
-use base_common_genesis::{BaseUpgrade, RollupConfig, SystemConfig};
+use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, SystemConfig};
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_consensus_upgrades::{Upgrade, Upgrades};
 use base_protocol::{BaseTimeUpdateTx, Deposits, L1BlockInfoTx, L2BlockInfo};
@@ -133,7 +133,8 @@ where
             let (updates, errors) = sys_config.update_with_receipts(
                 &receipts,
                 self.rollup_cfg.l1_system_config_address,
-                self.rollup_cfg.is_ecotone_active(header.timestamp),
+                self.rollup_cfg
+                    .is_feature_active_cascading(BaseFeature::BlobAwareL1Fees, header.timestamp),
             );
             for kind in &updates {
                 info!(target: "attributes", epoch = epoch.number, %kind, "Applied system config update");
@@ -170,7 +171,11 @@ where
             ));
         }
 
-        if self.rollup_cfg.is_first_denim_block(target_l2_time, l2_parent.block_info.timestamp) {
+        if self.rollup_cfg.is_feature_activation_block_cascading(
+            BaseFeature::SubsecondBlocks,
+            target_l2_time,
+            l2_parent.block_info.timestamp,
+        ) {
             // Preserve gas throughput and base-fee responsiveness per unit of wall-clock time
             // when Denim increases the number of blocks in each legacy block interval tenfold.
             sys_config.gas_limit /= u64::from(RollupConfig::DENIM_GAS_PARAMETER_SCALING_FACTOR);
@@ -180,24 +185,32 @@ where
         }
 
         let mut upgrade_transactions: Vec<Bytes> = vec![];
-        if self.rollup_cfg.is_ecotone_active(target_l2_time)
-            && !self.rollup_cfg.is_ecotone_active(l2_parent.block_info.timestamp)
-        {
+        if self.rollup_cfg.is_feature_activation_block_cascading(
+            BaseFeature::EcotoneUpgradeTransactions,
+            target_l2_time,
+            l2_parent.block_info.timestamp,
+        ) {
             upgrade_transactions.extend(Upgrades::ECOTONE.txs());
         }
-        if self.rollup_cfg.is_fjord_active(target_l2_time)
-            && !self.rollup_cfg.is_fjord_active(l2_parent.block_info.timestamp)
-        {
+        if self.rollup_cfg.is_feature_activation_block_cascading(
+            BaseFeature::FjordUpgradeTransactions,
+            target_l2_time,
+            l2_parent.block_info.timestamp,
+        ) {
             upgrade_transactions.extend(Upgrades::FJORD.txs());
         }
-        if self.rollup_cfg.is_isthmus_active(target_l2_time)
-            && !self.rollup_cfg.is_isthmus_active(l2_parent.block_info.timestamp)
-        {
+        if self.rollup_cfg.is_feature_activation_block_cascading(
+            BaseFeature::IsthmusUpgradeTransactions,
+            target_l2_time,
+            l2_parent.block_info.timestamp,
+        ) {
             upgrade_transactions.extend(Upgrades::ISTHMUS.txs());
         }
-        if self.rollup_cfg.is_jovian_active(target_l2_time)
-            && !self.rollup_cfg.is_jovian_active(l2_parent.block_info.timestamp)
-        {
+        if self.rollup_cfg.is_feature_activation_block_cascading(
+            BaseFeature::JovianUpgradeTransactions,
+            target_l2_time,
+            l2_parent.block_info.timestamp,
+        ) {
             upgrade_transactions.extend(Upgrades::JOVIAN.txs());
         }
 
@@ -217,7 +230,9 @@ where
         let mut encoded_l1_info_tx = Vec::with_capacity(l1_info_tx_envelope.length());
         l1_info_tx_envelope.encode_2718(&mut encoded_l1_info_tx);
 
-        let base_time_active = self.rollup_cfg.is_denim_active(target_l2_time);
+        let base_time_active = self
+            .rollup_cfg
+            .is_feature_active_cascading(BaseFeature::SubsecondBlocks, target_l2_time);
         let mut txs = Vec::with_capacity(
             1 + usize::from(base_time_active)
                 + deposit_transactions.len()
@@ -241,12 +256,12 @@ where
         txs.extend(upgrade_transactions);
 
         let mut withdrawals = None;
-        if self.rollup_cfg.is_canyon_active(target_l2_time) {
+        if self.rollup_cfg.is_feature_active_cascading(BaseFeature::Withdrawals, target_l2_time) {
             withdrawals = Some(Vec::default());
         }
 
         let mut parent_beacon_root = None;
-        if self.rollup_cfg.is_ecotone_active(target_l2_time) {
+        if self.rollup_cfg.is_feature_active_cascading(BaseFeature::BeaconRoots, target_l2_time) {
             // if the parent beacon root is not available, default to zero hash
             parent_beacon_root = Some(l1_header.parent_beacon_block_root.unwrap_or_default());
         }
@@ -273,7 +288,7 @@ where
             ),
             min_base_fee: self
                 .rollup_cfg
-                .is_jovian_active(target_l2_time)
+                .is_feature_active_cascading(BaseFeature::MinBaseFee, target_l2_time)
                 .then(|| sys_config.min_base_fee.unwrap_or_default()), /* Default to zero if not
                                                                         * set at Jovian */
         })
@@ -330,7 +345,7 @@ mod tests {
     use super::*;
     use crate::{
         errors::ResetError,
-        test_utils::{TestChainProvider, TestSystemConfigL2Fetcher},
+        test_utils::{TestChainProvider, TestL2ChainProvider},
     };
 
     fn generate_valid_log() -> Log {
@@ -405,10 +420,13 @@ mod tests {
         }
     }
 
+    /// Timestamp of the block built on the parent returned by [`system_config_test_builder`].
+    const TARGET_TIME: u64 = 110;
+
     fn system_config_test_builder(
-        fetcher: TestSystemConfigL2Fetcher,
+        fetcher: TestL2ChainProvider,
     ) -> (
-        StatefulAttributesBuilder<TestChainProvider, TestSystemConfigL2Fetcher>,
+        StatefulAttributesBuilder<TestChainProvider, TestL2ChainProvider>,
         L2BlockInfo,
         BlockNumHash,
     ) {
@@ -440,57 +458,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_derive_deposits_empty() {
-        let receipts = vec![];
-        let deposit_contract = Address::default();
-        let result = derive_deposits(B256::default(), &receipts, deposit_contract).await;
-        assert!(result.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_derive_deposits_non_deposit_events_filtered_out() {
+    async fn test_derive_deposits() {
         let deposit_contract = address!("1111111111111111111111111111111111111111");
-        let mut invalid = generate_valid_receipt();
-        invalid.logs[0].data = LogData::new_unchecked(vec![], Bytes::default());
-        let receipts = vec![generate_valid_receipt(), generate_valid_receipt(), invalid];
-        let result = derive_deposits(B256::default(), &receipts, deposit_contract).await;
-        assert_eq!(result.unwrap().len(), 5);
-    }
 
-    #[tokio::test]
-    async fn test_derive_deposits_non_deposit_contract_addr() {
-        let deposit_contract = address!("1111111111111111111111111111111111111111");
-        let mut invalid = generate_valid_receipt();
-        invalid.logs[0].address = Address::default();
-        let receipts = vec![generate_valid_receipt(), generate_valid_receipt(), invalid];
-        let result = derive_deposits(B256::default(), &receipts, deposit_contract).await;
-        assert_eq!(result.unwrap().len(), 5);
-    }
+        let mut non_deposit_event = generate_valid_receipt();
+        non_deposit_event.logs[0].data = LogData::new_unchecked(vec![], Bytes::default());
 
-    #[tokio::test]
-    async fn test_derive_deposits_decoding_errors() {
-        let deposit_contract = address!("1111111111111111111111111111111111111111");
-        let mut invalid = generate_valid_receipt();
-        invalid.logs[0].data =
+        let mut non_deposit_contract = generate_valid_receipt();
+        non_deposit_contract.logs[0].address = Address::default();
+
+        let mut undecodable = generate_valid_receipt();
+        undecodable.logs[0].data =
             LogData::new_unchecked(vec![Deposits::EVENT_ABI_HASH], Bytes::default());
-        let receipts = vec![generate_valid_receipt(), generate_valid_receipt(), invalid];
-        let result = derive_deposits(B256::default(), &receipts, deposit_contract).await;
-        let downcasted = result.unwrap_err();
-        assert_eq!(downcasted, DepositDecodeError::UnexpectedTopicsLen(1).into());
-    }
 
-    #[tokio::test]
-    async fn test_derive_deposits_succeeds() {
-        let deposit_contract = address!("1111111111111111111111111111111111111111");
-        let receipts = vec![generate_valid_receipt(), generate_valid_receipt()];
-        let result = derive_deposits(B256::default(), &receipts, deposit_contract).await;
-        assert_eq!(result.unwrap().len(), 4);
+        let cases = [
+            ("empty", vec![], Ok(0)),
+            ("succeeds", vec![generate_valid_receipt(), generate_valid_receipt()], Ok(4)),
+            (
+                "non-deposit events are filtered out",
+                vec![generate_valid_receipt(), generate_valid_receipt(), non_deposit_event],
+                Ok(5),
+            ),
+            (
+                "non-deposit contract address is filtered out",
+                vec![generate_valid_receipt(), generate_valid_receipt(), non_deposit_contract],
+                Ok(5),
+            ),
+            (
+                "decoding errors are returned",
+                vec![generate_valid_receipt(), generate_valid_receipt(), undecodable],
+                Err(DepositDecodeError::UnexpectedTopicsLen(1).into()),
+            ),
+        ];
+
+        for (name, receipts, expected) in cases {
+            let result = derive_deposits(B256::default(), &receipts, deposit_contract).await;
+            assert_eq!(result.map(|deposits| deposits.len()), expected, "{name}");
+        }
     }
 
     #[tokio::test]
     async fn test_prepare_payload_uses_only_exact_parent_system_config_seed() {
         let (mut builder, parent, epoch) =
-            system_config_test_builder(TestSystemConfigL2Fetcher::default());
+            system_config_test_builder(TestL2ChainProvider::default());
         builder.seed_parent_system_config(
             parent,
             SystemConfig { gas_limit: 123, ..Default::default() },
@@ -505,8 +515,9 @@ mod tests {
         let payload = builder.prepare_payload_attributes(parent, epoch).await.unwrap();
         assert_eq!(payload.gas_limit, Some(123));
 
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
+        let mut fetcher = TestL2ChainProvider::default();
         fetcher
+            .system_configs
             .insert(parent.block_info.hash, SystemConfig { gas_limit: 456, ..Default::default() });
         let (mut builder, parent, epoch) = system_config_test_builder(fetcher);
         let activation = builder.rollup_cfg.l2_block_timestamp(parent.block_info.number + 1);
@@ -519,8 +530,9 @@ mod tests {
         let payload = builder.prepare_payload_attributes(parent, epoch).await.unwrap();
         assert_eq!(payload.gas_limit, Some(456));
 
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
+        let mut fetcher = TestL2ChainProvider::default();
         fetcher
+            .system_configs
             .insert(parent.block_info.hash, SystemConfig { gas_limit: 456, ..Default::default() });
         let (mut builder, parent, epoch) = system_config_test_builder(fetcher);
         let mut mismatched_parent = parent;
@@ -539,9 +551,13 @@ mod tests {
     async fn test_prepare_payload_uses_system_config_for_exact_parent_hash() {
         let canonical_hash = B256::left_padding_from(&[1]);
         let reorged_hash = B256::left_padding_from(&[2]);
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(canonical_hash, SystemConfig { gas_limit: 123, ..Default::default() });
-        fetcher.insert(reorged_hash, SystemConfig { gas_limit: 456, ..Default::default() });
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher
+            .system_configs
+            .insert(canonical_hash, SystemConfig { gas_limit: 123, ..Default::default() });
+        fetcher
+            .system_configs
+            .insert(reorged_hash, SystemConfig { gas_limit: 456, ..Default::default() });
         let (mut builder, mut parent, epoch) = system_config_test_builder(fetcher);
         assert_eq!(parent.block_info.hash, canonical_hash);
 
@@ -588,7 +604,7 @@ mod tests {
         let mut builder = StatefulAttributesBuilder::new(
             cfg,
             Arc::new(Sepolia::l1_config()),
-            TestSystemConfigL2Fetcher::default(),
+            TestL2ChainProvider::default(),
             provider,
         );
         let parent = L2BlockInfo {
@@ -618,8 +634,8 @@ mod tests {
         let cfg = Arc::new(RollupConfig::default());
         let l1_cfg = Arc::new(Sepolia::l1_config());
         let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher.system_configs.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
         let header = Header::default();
         let hash = header.hash_slow();
@@ -645,8 +661,8 @@ mod tests {
         let cfg = Arc::new(RollupConfig::default());
         let l1_cfg = Arc::new(Sepolia::l1_config());
         let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher.system_configs.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
         let header = Header::default();
         let hash = header.hash_slow();
@@ -673,8 +689,8 @@ mod tests {
         let cfg = Arc::new(RollupConfig { block_time, ..Default::default() });
         let l1_cfg = Arc::new(Sepolia::l1_config());
         let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher.system_configs.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
         let header = Header { timestamp, ..Default::default() };
         let hash = header.hash_slow();
@@ -700,64 +716,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prepare_payload_without_forks() {
-        let block_time = 10_u64;
-        let timestamp = 100_u64;
-        let cfg = Arc::new(RollupConfig {
-            block_time,
-            genesis: ChainGenesis {
-                l2_time: timestamp.saturating_sub(block_time),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        let l1_cfg = Arc::new(Sepolia::l1_config());
-        let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
-        let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
-        let prev_randao = header.mix_hash;
-        let hash = header.hash_slow();
-        provider.insert_header(hash, header);
-        let mut builder =
-            StatefulAttributesBuilder::new(Arc::clone(&cfg), l1_cfg, fetcher, provider);
-        let epoch = BlockNumHash { hash, number: l2_number };
-        let l2_parent = L2BlockInfo {
-            block_info: BlockInfo {
-                hash: B256::ZERO,
-                number: l2_number,
-                timestamp,
-                parent_hash: hash,
-            },
-            l1_origin: BlockNumHash { hash, number: l2_number },
-            seq_num: 0,
-        };
-        let next_l2_time = cfg.l2_block_timestamp(l2_parent.block_info.number + 1);
-        let payload = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap();
-        let expected = BasePayloadAttributes {
-            payload_attributes: PayloadAttributes {
-                timestamp: next_l2_time,
-                prev_randao,
-                suggested_fee_recipient: Predeploys::SEQUENCER_FEE_VAULT,
-                parent_beacon_block_root: None,
-                withdrawals: None,
-                slot_number: None,
-                target_gas_limit: None,
-            },
-            transactions: payload.transactions.clone(),
-            no_tx_pool: Some(true),
-            gas_limit: Some(u64::from_be_bytes(
-                alloy_primitives::U64::from(SystemConfig::default().gas_limit).to_be_bytes(),
-            )),
-            eip_1559_params: None,
-            min_base_fee: None,
-        };
-        assert_eq!(payload, expected);
-        assert_eq!(payload.transactions.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
     async fn test_prepare_payload_inserts_base_time_update_at_tx_one() {
         let block_time = 2_u64;
         let timestamp = 100_u64;
@@ -778,8 +736,8 @@ mod tests {
         });
         let l1_cfg = Arc::new(Sepolia::l1_config());
         let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher.system_configs.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
         let header = Header { timestamp, ..Default::default() };
         let hash = header.hash_slow();
@@ -840,8 +798,8 @@ mod tests {
         });
         let l1_cfg = Arc::new(Sepolia::l1_config());
         let l2_number = 2;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher.system_configs.insert(
             B256::ZERO,
             SystemConfig {
                 gas_limit: 30_000_000,
@@ -907,8 +865,8 @@ mod tests {
             ..Default::default()
         });
 
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher.system_configs.insert(
             B256::ZERO,
             SystemConfig {
                 gas_limit: 300_000_000,
@@ -973,181 +931,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prepare_payload_with_canyon() {
-        let block_time = 10_u64;
-        let timestamp = 100_u64;
-        let cfg = Arc::new(RollupConfig {
-            block_time,
-            genesis: ChainGenesis {
-                l2_time: timestamp.saturating_sub(block_time),
-                ..Default::default()
-            },
-            upgrades: UpgradeConfig { canyon_time: Some(0), ..Default::default() },
-            ..Default::default()
-        });
-        let l1_cfg = Arc::new(Sepolia::l1_config());
-        let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
-        let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
-        let prev_randao = header.mix_hash;
-        let hash = header.hash_slow();
-        provider.insert_header(hash, header);
-        let mut builder =
-            StatefulAttributesBuilder::new(Arc::clone(&cfg), l1_cfg, fetcher, provider);
-        let epoch = BlockNumHash { hash, number: l2_number };
-        let l2_parent = L2BlockInfo {
-            block_info: BlockInfo {
-                hash: B256::ZERO,
-                number: l2_number,
-                timestamp,
-                parent_hash: hash,
-            },
-            l1_origin: BlockNumHash { hash, number: l2_number },
-            seq_num: 0,
-        };
-        let next_l2_time = cfg.l2_block_timestamp(l2_parent.block_info.number + 1);
-        let payload = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap();
-        let expected = BasePayloadAttributes {
-            payload_attributes: PayloadAttributes {
-                timestamp: next_l2_time,
-                prev_randao,
-                suggested_fee_recipient: Predeploys::SEQUENCER_FEE_VAULT,
-                parent_beacon_block_root: None,
-                withdrawals: Some(Vec::default()),
-                slot_number: None,
-                target_gas_limit: None,
-            },
-            transactions: payload.transactions.clone(),
-            no_tx_pool: Some(true),
-            gas_limit: Some(u64::from_be_bytes(
-                alloy_primitives::U64::from(SystemConfig::default().gas_limit).to_be_bytes(),
-            )),
-            eip_1559_params: None,
-            min_base_fee: None,
-        };
-        assert_eq!(payload, expected);
-        assert_eq!(payload.transactions.unwrap().len(), 1);
-    }
+    async fn test_prepare_payload_by_fork() {
+        let ecotone_txs: Vec<Bytes> = Upgrades::ECOTONE.txs().collect();
+        let fjord_txs: Vec<Bytes> = Upgrades::FJORD.txs().collect();
 
-    #[tokio::test]
-    async fn test_prepare_payload_with_ecotone() {
-        let block_time = 2_u64;
-        let timestamp = 100_u64;
-        let cfg = Arc::new(RollupConfig {
-            block_time,
-            genesis: ChainGenesis {
-                l2_time: timestamp.saturating_sub(block_time),
-                ..Default::default()
-            },
-            upgrades: UpgradeConfig { ecotone_time: Some(102), ..Default::default() },
-            ..Default::default()
-        });
-        let l1_cfg = Arc::new(Sepolia::l1_config());
-        let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
-        let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
-        let parent_beacon_block_root = Some(header.parent_beacon_block_root.unwrap_or_default());
-        let prev_randao = header.mix_hash;
-        let hash = header.hash_slow();
-        provider.insert_header(hash, header);
-        let mut builder =
-            StatefulAttributesBuilder::new(Arc::clone(&cfg), l1_cfg, fetcher, provider);
-        let epoch = BlockNumHash { hash, number: l2_number };
-        let l2_parent = L2BlockInfo {
-            block_info: BlockInfo {
-                hash: B256::ZERO,
-                number: l2_number,
-                timestamp,
-                parent_hash: hash,
-            },
-            l1_origin: BlockNumHash { hash, number: l2_number },
-            seq_num: 0,
-        };
-        let next_l2_time = cfg.l2_block_timestamp(l2_parent.block_info.number + 1);
-        let payload = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap();
-        let expected = BasePayloadAttributes {
-            payload_attributes: PayloadAttributes {
-                timestamp: next_l2_time,
-                prev_randao,
-                suggested_fee_recipient: Predeploys::SEQUENCER_FEE_VAULT,
-                parent_beacon_block_root,
-                withdrawals: Some(vec![]),
-                slot_number: None,
-                target_gas_limit: None,
-            },
-            transactions: payload.transactions.clone(),
-            no_tx_pool: Some(true),
-            gas_limit: Some(u64::from_be_bytes(
-                alloy_primitives::U64::from(SystemConfig::default().gas_limit).to_be_bytes(),
-            )),
-            eip_1559_params: None,
-            min_base_fee: None,
-        };
-        assert_eq!(payload, expected);
-        assert_eq!(payload.transactions.unwrap().len(), 7);
-    }
+        // Each fork activates in the block being built, so its upgrade transactions must follow
+        // the L1-info transaction. Ecotone and Fjord imply the earlier forks.
+        let cases = [
+            ("without forks", UpgradeConfig::default(), false, false, vec![]),
+            (
+                "canyon",
+                UpgradeConfig { canyon_time: Some(0), ..Default::default() },
+                true,
+                false,
+                vec![],
+            ),
+            (
+                "ecotone",
+                UpgradeConfig { ecotone_time: Some(TARGET_TIME), ..Default::default() },
+                true,
+                true,
+                ecotone_txs.clone(),
+            ),
+            (
+                "fjord",
+                UpgradeConfig { fjord_time: Some(TARGET_TIME), ..Default::default() },
+                true,
+                true,
+                [ecotone_txs, fjord_txs].concat(),
+            ),
+        ];
 
-    #[tokio::test]
-    async fn test_prepare_payload_with_fjord() {
-        let block_time = 2_u64;
-        let timestamp = 100_u64;
-        let cfg = Arc::new(RollupConfig {
-            block_time,
-            genesis: ChainGenesis {
-                l2_time: timestamp.saturating_sub(block_time),
-                ..Default::default()
-            },
-            upgrades: UpgradeConfig { fjord_time: Some(102), ..Default::default() },
-            ..Default::default()
-        });
-        let l1_cfg = Arc::new(Sepolia::l1_config());
-        let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
-        let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
-        let prev_randao = header.mix_hash;
-        let hash = header.hash_slow();
-        provider.insert_header(hash, header);
-        let mut builder =
-            StatefulAttributesBuilder::new(Arc::clone(&cfg), l1_cfg, fetcher, provider);
-        let epoch = BlockNumHash { hash, number: l2_number };
-        let l2_parent = L2BlockInfo {
-            block_info: BlockInfo {
-                hash: B256::ZERO,
-                number: l2_number,
-                timestamp,
-                parent_hash: hash,
-            },
-            l1_origin: BlockNumHash { hash, number: l2_number },
-            seq_num: 0,
-        };
-        let next_l2_time = cfg.l2_block_timestamp(l2_parent.block_info.number + 1);
-        let payload = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap();
-        let expected = BasePayloadAttributes {
-            payload_attributes: PayloadAttributes {
-                timestamp: next_l2_time,
-                prev_randao,
-                suggested_fee_recipient: Predeploys::SEQUENCER_FEE_VAULT,
-                parent_beacon_block_root: Some(B256::ZERO),
-                withdrawals: Some(vec![]),
-                slot_number: None,
-                target_gas_limit: None,
-            },
-            transactions: payload.transactions.clone(),
-            no_tx_pool: Some(true),
-            gas_limit: Some(u64::from_be_bytes(
-                alloy_primitives::U64::from(SystemConfig::default().gas_limit).to_be_bytes(),
-            )),
-            eip_1559_params: None,
-            min_base_fee: None,
-        };
-        assert_eq!(payload.transactions.as_ref().unwrap().len(), 10);
-        assert_eq!(payload, expected);
+        for (name, upgrades, withdrawals, beacon_root, upgrade_txs) in cases {
+            let mut fetcher = TestL2ChainProvider::default();
+            fetcher.system_configs.insert(B256::left_padding_from(&[1]), SystemConfig::default());
+            let (mut builder, parent, epoch) = system_config_test_builder(fetcher);
+            Arc::make_mut(&mut builder.rollup_cfg).upgrades = upgrades;
+
+            let payload = builder.prepare_payload_attributes(parent, epoch).await.unwrap();
+            let transactions = payload.transactions.clone().unwrap();
+
+            let l1_info = BaseTxEnvelope::decode_2718_exact(&transactions[0]).unwrap();
+            assert_eq!(
+                l1_info.as_deposit().unwrap().to,
+                alloy_primitives::TxKind::Call(Predeploys::L1_BLOCK_INFO),
+                "{name}: tx 0 must be the L1-info deposit"
+            );
+            assert_eq!(&transactions[1..], upgrade_txs.as_slice(), "{name}: upgrade txs");
+
+            let expected = BasePayloadAttributes {
+                payload_attributes: PayloadAttributes {
+                    timestamp: TARGET_TIME,
+                    prev_randao: B256::ZERO,
+                    suggested_fee_recipient: Predeploys::SEQUENCER_FEE_VAULT,
+                    parent_beacon_block_root: beacon_root.then_some(B256::ZERO),
+                    withdrawals: withdrawals.then(Vec::new),
+                    slot_number: None,
+                    target_gas_limit: None,
+                },
+                transactions: Some(transactions),
+                no_tx_pool: Some(true),
+                gas_limit: Some(SystemConfig::default().gas_limit),
+                eip_1559_params: None,
+                min_base_fee: None,
+            };
+            assert_eq!(payload, expected, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -1161,8 +1010,8 @@ mod tests {
         });
         let l1_cfg = Arc::new(Sepolia::l1_config());
         let l2_number = 1;
-        let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(B256::ZERO, SystemConfig::default());
+        let mut fetcher = TestL2ChainProvider::default();
+        fetcher.system_configs.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
 
         // The epoch header's parent_hash must match l2_parent.l1_origin.hash.

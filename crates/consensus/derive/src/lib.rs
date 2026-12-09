@@ -17,8 +17,8 @@ pub use attributes::StatefulAttributesBuilder;
 
 mod errors;
 pub use errors::{
-    BatchDecompressionError, BlobDecodingError, BlobProviderError, BuilderError,
-    PipelineEncodingError, PipelineError, PipelineErrorKind, ResetError,
+    BlobDecodingError, BlobProviderError, BuilderError, PipelineEncodingError, PipelineError,
+    PipelineErrorKind, ResetError,
 };
 
 mod pipeline;
@@ -29,10 +29,7 @@ pub use pipeline::{
 };
 
 mod sources;
-pub use sources::{
-    BLOB_ENCODING_ROUNDS, BLOB_ENCODING_VERSION, BLOB_MAX_DATA_SIZE, BlobData, BlobSource,
-    CalldataSource, EthereumDataSource,
-};
+pub use sources::{BLOB_MAX_DATA_SIZE, BlobData, BlobSource, CalldataSource, EthereumDataSource};
 
 mod stages;
 pub use stages::{
@@ -46,7 +43,7 @@ mod traits;
 pub use traits::{
     AttributesBuilder, AttributesProvider, BatchValidationProviderDerive, BlobProvider,
     ChainProvider, DataAvailabilityProvider, L2ChainProvider, NextAttributes, OriginAdvancer,
-    OriginProvider, Pipeline, ResetProvider, SignalReceiver, StageReset,
+    OriginProvider, Pipeline, SignalReceiver, StageReset,
 };
 
 mod types;

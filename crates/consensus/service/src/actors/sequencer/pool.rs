@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use base_common_genesis::RollupConfig;
+use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_protocol::BlockInfo;
 
@@ -51,57 +51,24 @@ impl PoolActivation {
             return false;
         }
 
-        // Do not include transactions in the first Ecotone block.
-        if self
-            .rollup_config
-            .is_first_ecotone_block(attributes.payload_attributes.timestamp, parent_timestamp)
-        {
-            return false;
-        }
-
-        // Do not include transactions in the first Fjord block.
-        if self
-            .rollup_config
-            .is_first_fjord_block(attributes.payload_attributes.timestamp, parent_timestamp)
-        {
-            return false;
-        }
-
-        // Do not include transactions in the first Granite block.
-        if self
-            .rollup_config
-            .is_first_granite_block(attributes.payload_attributes.timestamp, parent_timestamp)
-        {
-            return false;
-        }
-
-        // Do not include transactions in the first Holocene block.
-        if self
-            .rollup_config
-            .is_first_holocene_block(attributes.payload_attributes.timestamp, parent_timestamp)
-        {
-            return false;
-        }
-
-        // Do not include transactions in the first Isthmus block.
-        if self
-            .rollup_config
-            .is_first_isthmus_block(attributes.payload_attributes.timestamp, parent_timestamp)
-        {
-            return false;
-        }
-
-        // Do not include transactions in the first Jovian block.
-        // See: `<https://github.com/ethereum-optimism/specs/blob/main/specs/protocol/jovian/derivation.md#activation-block-rules>`
-        if self
-            .rollup_config
-            .is_first_jovian_block(attributes.payload_attributes.timestamp, parent_timestamp)
-        {
-            return false;
-        }
-
-        // Transaction pool transactions are enabled if none of the reasons to disable are satisfied
-        // above.
-        true
+        // Do not include transactions in the first block of each of these upgrades.
+        // Jovian: `<https://github.com/ethereum-optimism/specs/blob/main/specs/protocol/jovian/derivation.md#activation-block-rules>`
+        let timestamp = attributes.payload_attributes.timestamp;
+        ![
+            BaseFeature::EcotoneUpgradeTransactions,
+            BaseFeature::FjordUpgradeTransactions,
+            BaseFeature::GraniteTransitionNoTxPool,
+            BaseFeature::HoloceneTransitionNoTxPool,
+            BaseFeature::IsthmusUpgradeTransactions,
+            BaseFeature::JovianUpgradeTransactions,
+        ]
+        .into_iter()
+        .any(|feature| {
+            self.rollup_config.is_feature_activation_block_cascading(
+                feature,
+                timestamp,
+                parent_timestamp,
+            )
+        })
     }
 }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use base_cli_utils::{LogConfig, RuntimeManager};
+use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_proof_worker::{
     DEFAULT_JOB_DISCOVERY_LOCK_DURATION_SECONDS, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS,
 };
@@ -15,7 +15,6 @@ use base_proof_zk_host::{
 use base_prover_service_client::{ProverServiceClientConfig, ProverWorkerClient};
 use clap::Parser;
 use eyre::WrapErr;
-use reth_node_core::args::TraceArgs;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use url::Url;
@@ -229,11 +228,12 @@ impl WorkerArgs {
 
         let client_config = ProverServiceClientConfig::new(args.prover_service_endpoint.clone())
             .with_request_timeout(Duration::from_secs(args.prover_service_request_timeout_secs));
-        let Some(client) = Self::connect_prover_service_client(&client_config, &cancel).await?
-        else {
+        if cancel.is_cancelled() {
             info!("zk prover host worker startup cancelled");
             return Ok(());
-        };
+        }
+        let client = ProverWorkerClient::connect(&client_config)
+            .wrap_err("failed to connect to prover service")?;
 
         let heartbeat = ProofGeneratorHeartbeatConfig::with_max_consecutive_failures(
             Duration::from_secs(args.proof_generator_heartbeat_interval_secs),
@@ -260,19 +260,5 @@ impl WorkerArgs {
         );
         host.run_until_cancelled(cancel).await;
         Ok(())
-    }
-
-    async fn connect_prover_service_client(
-        client_config: &ProverServiceClientConfig,
-        cancel: &CancellationToken,
-    ) -> eyre::Result<Option<ProverWorkerClient>> {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Ok(None),
-            result = async {
-                ProverWorkerClient::connect(client_config)
-                    .wrap_err("failed to connect to prover service")
-            } => result.map(Some),
-        }
     }
 }

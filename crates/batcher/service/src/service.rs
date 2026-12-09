@@ -10,7 +10,7 @@ use base_batcher_core::{AdminHandle, BatchDriver, BatchDriverInputs, DaThrottle}
 use base_batcher_encoder::{BatchEncoder, BatcherMetrics};
 use base_batcher_source::{HybridL1HeadSource, PollingBlockSource};
 use base_common_network::Base;
-use base_consensus_rpc::RollupNodeApiClient;
+use base_consensus_rpc_types::RollupNodeApiClient;
 use base_retry::{DEFAULT_UNBOUNDED_MAX_DELAY, RetryConfig};
 use base_runtime::TokioRuntime;
 use base_tx_manager::{BaseTxMetrics, SimpleTxManager};
@@ -915,22 +915,6 @@ mod tests {
         for read in &reads {
             read.assert_calls_async(1).await;
         }
-    }
-
-    /// Setup goes past the batcher check when the signer is the one the `SystemConfig` authorizes.
-    #[tokio::test]
-    async fn setup_accepts_the_signer_the_system_config_authorizes() {
-        let server = MockServer::start_async().await;
-        let signer = Address::repeat_byte(0x51);
-        mock_system_config(&server, signer).await;
-        // Setup reads the L1 head right after the check, so a served read means the check passed.
-        let l1_head = mock_rpc(&server, r#"{"method":"eth_blockNumber"}"#, r#""0x1""#.into()).await;
-
-        // Setup fails later, on the reads this test does not mock.
-        let _ =
-            BatcherService::new(mocked_config(&server, signer)).setup(TokioRuntime::new()).await;
-
-        assert!(l1_head.calls_async().await > 0, "setup must go past the check");
     }
 
     /// A shadow batcher posts to its own inbox, so setup does not check its signer against the
