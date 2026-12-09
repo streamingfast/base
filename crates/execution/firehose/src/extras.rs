@@ -20,7 +20,7 @@ use alloy_evm::Evm as _;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use base_common_consensus::{AccountChange, Predeploys, TxBaseConstants};
 use base_common_evm::{
-    BaseContext, BaseEvm, BaseSpecId, BaseTransaction, BaseTxTr, BaseUpgrade,
+    BaseContext, BaseEvm, BaseFeature, BaseSpecId, BaseTransaction, BaseTxTr, BaseUpgrade,
     DEPOSIT_TRANSACTION_TYPE, TxBaseCommittedPhases,
 };
 use firehose_tracer::{
@@ -307,18 +307,28 @@ impl OpPreTxAdjust {
             sender_auth: if k1_signature.is_some() { Vec::new() } else { sender_auth.to_vec() },
         });
 
-        let (_, inspector, _) = evm.components_mut();
-        inspector.set_root_journal_reasons(RootJournalReasons {
-            decreases: vec![(payer, Reason::GasBuy)],
-            // In the order `TxBaseExecutor::settle_fees` credits them: an account listed twice,
-            // such as a payer that is also the beneficiary, takes its reasons in this order.
-            increases: vec![
-                (payer, Reason::GasRefund),
+        // Under gas-limit billing the payer pays for the whole reserved budget at the price it
+        // was pre-charged at, so there is no refund and no journal entry for one. Listing it
+        // anyway would hand its reason to the payer's next credit, such as its tip when it is
+        // also the beneficiary.
+        let refunds_payer =
+            !evm.ctx().cfg().spec().is_feature_enabled(BaseFeature::GasLimitBilling);
+        // In the order `TxBaseExecutor::settle_fees` credits them: an account listed twice, such
+        // as a payer that is also the beneficiary, takes its reasons in this order.
+        let increases = refunds_payer
+            .then_some((payer, Reason::GasRefund))
+            .into_iter()
+            .chain([
                 (Predeploys::BASE_FEE_VAULT, Reason::RewardTransactionFee),
                 (beneficiary, Reason::RewardTransactionFee),
                 (Predeploys::L1_FEE_VAULT, Reason::RewardTransactionFee),
                 (Predeploys::OPERATOR_FEE_VAULT, Reason::RewardTransactionFee),
-            ],
+            ])
+            .collect();
+        let (_, inspector, _) = evm.components_mut();
+        inspector.set_root_journal_reasons(RootJournalReasons {
+            decreases: vec![(payer, Reason::GasBuy)],
+            increases,
         });
     }
 

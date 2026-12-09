@@ -157,7 +157,11 @@ fn failed_phase_reverts_its_calls_and_keeps_committed_ones() {
     let alice = Account::Alice.address();
     let root = root_balance_changes(&trx);
     assert_eq!(root.first(), Some(&(alice, Reason::GasBuy as i32)), "payer charged first");
-    assert!(root.contains(&(alice, Reason::GasRefund as i32)), "payer refunded");
+    assert!(
+        !root.contains(&(alice, Reason::GasRefund as i32)),
+        "gas-limit billing leaves nothing to refund"
+    );
+    assert_eq!(300_000, trx.gas_used, "gas-limit billing reports the whole gas limit");
     assert!(
         root.contains(&(BENEFICIARY, Reason::RewardTransactionFee as i32)),
         "tip to the beneficiary"
@@ -190,7 +194,10 @@ fn named_payer_and_nonce_channel() {
 
     let root = root_balance_changes(&trx);
     assert_eq!(root.first(), Some(&(bob, Reason::GasBuy as i32)), "the payer is charged");
-    assert!(root.contains(&(bob, Reason::GasRefund as i32)), "the payer is refunded");
+    assert!(
+        !root.contains(&(bob, Reason::GasRefund as i32)),
+        "gas-limit billing leaves nothing to refund"
+    );
     assert!(
         !root.iter().any(|(address, _)| *address == Account::Alice.address()),
         "the sender pays nothing: {root:?}"
@@ -245,7 +252,7 @@ fn open_payer_signature_that_does_not_recover_rejects_the_block() {
 }
 
 #[test]
-fn payer_that_is_the_beneficiary_gets_its_refund_then_its_tip() {
+fn payer_that_is_the_beneficiary_gets_its_tip_as_a_fee_reward() {
     let genesis = genesis();
     let alice = Account::Alice.address();
     let mut context = context(&genesis);
@@ -260,9 +267,9 @@ fn payer_that_is_the_beneficiary_gets_its_refund_then_its_tip() {
         .map(|change| change.reason)
         .collect();
     assert_eq!(
-        vec![Reason::GasBuy as i32, Reason::GasRefund as i32, Reason::RewardTransactionFee as i32],
+        vec![Reason::GasBuy as i32, Reason::RewardTransactionFee as i32],
         root_reasons,
-        "the payer is charged, refunded, then tipped"
+        "the payer is charged, then tipped, with no refund under gas-limit billing"
     );
 
     // Across every call, including the 1 wei the payer sends in its call, each change of the
