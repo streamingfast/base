@@ -8,7 +8,8 @@ use audit_archiver_lib::{
     DEFAULT_TRANSACTION_EVENT_BRIN_SUMMARY_INTERVAL_SECS,
     DEFAULT_TRANSACTION_EVENT_COLD_RETENTION_DAYS, DEFAULT_TRANSACTION_EVENT_HOT_RETENTION_DAYS,
     DEFAULT_TRANSACTION_EVENT_MAX_BATCH_SIZE, DEFAULT_TRANSACTION_EVENT_MAX_DATA_BYTES,
-    DEFAULT_TRANSACTION_EVENT_MAX_EVENT_BYTES, DEFAULT_TRANSACTION_EVENT_MAX_REQUEST_BYTES,
+    DEFAULT_TRANSACTION_EVENT_MAX_EVENT_BYTES, DEFAULT_TRANSACTION_EVENT_MAX_IN_FLIGHT_REQUESTS,
+    DEFAULT_TRANSACTION_EVENT_MAX_REQUEST_BYTES,
     DEFAULT_TRANSACTION_EVENT_PARTITION_LOCK_TIMEOUT_MS,
     DEFAULT_TRANSACTION_EVENT_RETENTION_INTERVAL_SECS,
     DEFAULT_TRANSACTION_EVENT_WARM_RETENTION_DAYS,
@@ -49,11 +50,6 @@ enum Command {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MigrationDirection {
     Up,
-}
-
-#[derive(Debug, Clone)]
-struct HealthState {
-    transaction_event_sink: PgTransactionEventSink,
 }
 
 #[derive(Parser, Debug)]
@@ -183,6 +179,14 @@ struct Args {
         default_value_t = DEFAULT_TRANSACTION_EVENT_MAX_REQUEST_BYTES
     )]
     transaction_event_max_request_bytes: usize,
+
+    /// Maximum transaction event ingest requests handled at once; extra requests get a 503.
+    #[arg(
+        long,
+        env = "TIPS_AUDIT_TRANSACTION_EVENT_MAX_IN_FLIGHT_REQUESTS",
+        default_value_t = DEFAULT_TRANSACTION_EVENT_MAX_IN_FLIGHT_REQUESTS
+    )]
+    transaction_event_max_in_flight_requests: usize,
 }
 
 #[tokio::main]
@@ -288,6 +292,7 @@ async fn run_server(args: Args) -> Result<()> {
         max_event_bytes: args.transaction_event_max_event_bytes,
         max_data_bytes: args.transaction_event_max_data_bytes,
         max_request_bytes: args.transaction_event_max_request_bytes,
+        max_in_flight_requests: args.transaction_event_max_in_flight_requests,
     };
     let path = config.path.clone();
     info!(rpc_addr = %rpc_addr, %path, "transaction event HTTP ingest enabled on audit RPC server");
@@ -388,15 +393,15 @@ fn health_router(transaction_event_sink: PgTransactionEventSink) -> axum::Router
     axum::Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
-        .with_state(HealthState { transaction_event_sink })
+        .with_state(transaction_event_sink)
 }
 
 async fn healthz_handler() -> &'static str {
     "ok\n"
 }
 
-async fn readyz_handler(State(state): State<HealthState>) -> Response {
-    match state.transaction_event_sink.check_schema_ready().await {
+async fn readyz_handler(State(sink): State<PgTransactionEventSink>) -> Response {
+    match sink.check_schema_ready().await {
         Ok(()) => (StatusCode::OK, "ready\n".to_string()).into_response(),
         Err(err) => {
             error!(error = %err, "audit archiver readiness check failed");

@@ -258,9 +258,10 @@ persists the current set of known ENRs to the boot store every 60 seconds.
 
 The driver communicates with the rest of the system through a
 [`Discv5Handler`](../../crates/consensus/disc/src/handler.rs),
-which is just a thin wrapper around an `mpsc::Sender`. Other parts of the system can request
-metrics, peer lists, the local ENR, or ask the discovery service to ban specific addresses. This
-channel-based design avoids the need for shared mutable state across async boundaries.
+which is just a thin wrapper around an `mpsc::Sender`. Other parts of the system can request the
+peer count, peer lists, routing table information, and the local ENR. They can also ask the discovery
+service to ban specific addresses. This channel-based design avoids the need for shared mutable
+state across async boundaries.
 
 
 ### Gossip: broadcasting blocks with libp2p and gossipsub
@@ -450,22 +451,39 @@ could repeatedly attempt to connect, wasting resources. The gater ensures that c
 are bounded and that known-bad actors can be blocked at the connection level rather than just at the
 gossip level.
 
+Protecting a peer (with `opp2p_protectPeer`, or at startup with `--p2p.trusted-peers`) exempts it
+from the redial limit, from the `--p2p.peers.hi` connection cap, and from score bans.
+`--p2p.trusted-peers` takes comma-separated multiaddrs with a `/p2p/<peer-id>` component, or ENRs
+(the `ENR` field of `opp2p_self`). Besides protecting each peer, the node dials it at startup,
+redials it every minute while disconnected, and adds it as a GossipSub explicit peer, so it receives
+every gossiped block regardless of mesh selection. Explicit peering is configured per node: a node
+refuses mesh GRAFTs from peers it trusts, so operators should list each other on both sides.
+
 
 ### The libp2p Behaviour: combining protocols
 
 The [`Behaviour`](https://github.com/base/base/blob/main/crates/consensus/gossip/src/behaviour.rs)
-struct is a libp2p `NetworkBehaviour` that combines several sub-protocols into a single swarm
-(libp2p's term for the combination of a transport layer, a set of protocol behaviors, and connection
-management — essentially the "networking engine"):
+struct is a libp2p `NetworkBehaviour` that combines connection limits and three sub-protocols into a
+single swarm (libp2p's term for the combination of a transport layer, a set of protocol behaviors,
+and connection management — essentially the "networking engine"):
 
 ```rust
 #[derive(NetworkBehaviour)]
+#[behaviour(out_event = "Event")]
 pub struct Behaviour {
+    pub connection_limits: libp2p::connection_limits::Behaviour,
     pub ping: libp2p::ping::Behaviour,
     pub gossipsub: libp2p::gossipsub::Behaviour,
     pub identify: libp2p::identify::Behaviour,
 }
 ```
+
+The `connection_limits` behaviour caps pending and established connections and speaks no wire
+protocol. It is the first field because libp2p calls each behaviour's connection hooks in field
+order, so it rejects excess connections before the other behaviours allocate handlers. By default
+it allows 30 established connections, 5 pending inbound, 16 pending outbound and 1 per peer. The
+CLI sets the established cap from `--p2p.peers.hi` and the pending outbound cap from
+`--p2p.max-pending-outgoing`.
 
 The `ping` behaviour sends periodic keepalive pings to connected peers and measures round-trip
 times. The `gossipsub` behaviour handles the actual block gossip. The `identify` behaviour exchanges
@@ -602,18 +620,15 @@ nodes and DNS-based discovery.
 ### The BaseNetworkBuilder
 
 The [`BaseNetworkBuilder`](https://github.com/base/base/blob/main/crates/execution/node/src/node.rs)
-is the component that configures reth's network for Base. It has two configuration knobs:
+is the component that configures reth's network for Base. It has one configuration knob:
 
 ```rust
 pub struct BaseNetworkBuilder {
-    pub disable_txpool_gossip: bool,
     pub disable_discovery_v4: bool,
 }
 ```
 
-The `disable_txpool_gossip` flag is particularly important for rollup nodes. When a node is
-configured with a sequencer endpoint (meaning it should forward transactions to the sequencer rather
-than including them in blocks itself), transaction pool gossip is disabled. This prevents the node
+Transaction pool gossip is always disabled. This prevents the node
 from broadcasting pending transactions to the rest of the network, because in a rollup the sequencer
 is the only entity that orders transactions.
 
@@ -715,9 +730,9 @@ Transaction gossip on the DevP2P network is disabled. `--rollup.discovery.v4` en
 discv4 discovery protocol (disabled by default since Base uses discv5).
 `--rollup.txpool-ordering` selects between `coinbase-tip` and `timestamp` ordering strategies.
 
-The standard reth network flags still apply: `--network.addr` and `--network.port` control the RLPx
-bind address (default port 30303), `--network.discovery.disable-discovery` turns off all peer
-discovery, and `--network.discovery.bootnodes` provides custom boot node addresses.
+The standard reth network flags still apply: `--addr` and `--port` control the RLPx
+bind address (default port 30303), `--disable-discovery` turns off all peer
+discovery, and `--bootnodes` provides custom boot node addresses.
 
 
 ## How the two stacks interact at runtime

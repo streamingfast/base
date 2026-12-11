@@ -6,29 +6,10 @@
 pub mod firehose;
 
 use base_execution_cli::{Cli, StandardBaseRethNode, StandardNodeArgs};
-use url::Url;
 
-use crate::firehose::{FirehoseExtension, FirehoseFlashblocksExtension};
+use crate::firehose::FirehoseExtension;
 
-/// CLI arguments: upstream's standard set extended with Firehose-specific options.
-#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
-pub struct Args {
-    /// Standard upstream node arguments.
-    #[command(flatten)]
-    pub standard: StandardNodeArgs,
-
-    /// WebSocket URL of a flashblocks feed to re-execute through a dedicated Firehose tracer.
-    ///
-    /// When set (and the Firehose tracer is initialized), each incoming flashblock is
-    /// re-executed and emitted as a partial-block FIRE event so the downstream Firehose
-    /// consumer can observe state ahead of canonical engine-API confirmation. Independent of
-    /// `--flashblocks-url` (which drives RPC pending state, not Firehose). Disabled (no-op)
-    /// when unset.
-    #[arg(long = "firehose-flashblocks-url")]
-    pub firehose_flashblocks_url: Option<Url>,
-}
-
-type NodeCli = Cli<Args>;
+type NodeCli = Cli<StandardNodeArgs>;
 
 #[global_allocator]
 static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::new_allocator();
@@ -48,11 +29,8 @@ fn main() {
     let cli = base_cli_utils::parse_cli!(NodeCli);
 
     cli.run(|builder, args| async move {
-        let mut runner = StandardBaseRethNode::runner_with_version_metrics(args.standard)?;
+        let mut runner = StandardBaseRethNode::runner_with_version_metrics(args)?;
         runner.install_ext::<FirehoseExtension>(());
-        if let Some(url) = args.firehose_flashblocks_url {
-            runner.install_ext::<FirehoseFlashblocksExtension>(Some(url));
-        }
         runner.run(builder).await
     })
     .unwrap();

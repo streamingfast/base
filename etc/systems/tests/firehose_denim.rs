@@ -21,7 +21,7 @@ use base_firehose_tests::{BaseFirehoseCapture, BlockInvariants};
 use base_system_tests::SystemTestStackBuilder;
 use eyre::{OptionExt, Result, WrapErr, ensure};
 
-/// Leaves enough pre-Denim runway for the stack to start, as `builder_cutover.rs` does.
+/// Leaves enough pre-Denim runway for the stack to start.
 const DENIM_ACTIVATION_BLOCK: u64 = 25;
 /// How long to wait for the follower node to validate (and therefore trace) a block.
 const TRACE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -37,7 +37,6 @@ async fn denim_activation_block_traces_base_time_install() -> Result<()> {
         .with_l2_chain_id(common::L2_CHAIN_ID)
         .with_base_cobalt_activation_block(0)
         .with_base_denim_activation_block(DENIM_ACTIVATION_BLOCK)
-        .with_payload_builder_cutover()
         .build()
         .await?;
 

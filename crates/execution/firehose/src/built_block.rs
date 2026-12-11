@@ -12,7 +12,7 @@ use reth_evm::{ConfigureEvm, Database, execute::BlockExecutionError};
 use reth_firehose::{ChainHooks, FinalizedBlockRef, FirehoseBlockTracer};
 use reth_primitives_traits::{NodePrimitives, RecoveredBlock};
 use reth_revm::{State, database::StateProviderDatabase};
-use reth_storage_api::{HeaderProvider, StateProviderFactory};
+use reth_storage_api::{HeaderProvider, StateProvider, StateProviderFactory};
 
 use crate::{OpChainHooks, OpFirehoseEvmConfig};
 
@@ -92,7 +92,7 @@ impl BuiltBlock {
         let state_provider =
             client.state_by_block_hash(parent_hash).map_err(BlockExecutionError::other)?;
         let mut state = State::builder()
-            .with_database(StateProviderDatabase::new(&state_provider))
+            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
             .with_bundle_update()
             .build();
 

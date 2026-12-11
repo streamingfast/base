@@ -22,6 +22,7 @@ alloy-signer-local.workspace = true
 alloy-sol-types = { workspace = true, features = ["std"] }
 alloy-eips = { workspace = true, features = ["std", "kzg"] }
 alloy-rpc-types-eth = { workspace = true, features = ["std"] }
+alloy-transport-http = { workspace = true, features = ["reqwest", "reqwest-rustls-tls"] }
 
 # base
 base-metrics.workspace = true
@@ -36,9 +37,11 @@ thiserror.workspace = true
 serde_json.workspace = true
 metrics = { workspace = true, optional = true }
 tracing = { workspace = true, features = ["std"] }
+tokio-util.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
+tower.workspace = true
 rayon.workspace = true
 rstest.workspace = true
 proptest.workspace = true
@@ -47,7 +50,9 @@ humantime.workspace = true
 async-trait.workspace = true
 alloy-signer.workspace = true
 alloy-json-rpc.workspace = true
+alloy-rpc-client.workspace = true
 alloy-node-bindings.workspace = true
+tracing-subscriber.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 base-runtime = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread"] }

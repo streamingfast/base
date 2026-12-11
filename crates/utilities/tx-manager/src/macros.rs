@@ -12,8 +12,10 @@
 /// );
 /// ```
 ///
-/// The generated struct exposes confirmations, fee limits, timeouts, polling
-/// intervals, and blob fee controls. Each env-backed field uses
+/// The generated struct exposes confirmations, fee limits, timeouts and polling
+/// intervals. It has no blob fee settings: the services built on it send no blob
+/// transactions, and keep the defaults of [`TxManagerConfig`](crate::TxManagerConfig).
+/// Each env-backed field uses
 /// `concat!($prefix, "_", "FIELD_NAME")` — e.g., with prefix
 /// `"BASE_CHALLENGER_TX_MANAGER"` the num-confirmations field reads from
 /// `BASE_CHALLENGER_TX_MANAGER_NUM_CONFIRMATIONS`.
@@ -172,17 +174,6 @@ macro_rules! define_tx_manager_cli {
                 value_parser = ::humantime::parse_duration
             )]
             pub tx_not_in_mempool_timeout: ::std::time::Duration,
-
-            /// Minimum blob base fee (in gwei) to use for blob transactions.
-            /// Accepts decimal strings (e.g. `"1"`, `"0.5"`).
-            /// Stored as wei after parsing.
-            #[arg(
-                long = "tx-manager.min-blob-fee",
-                env = concat!($prefix, "_", "MIN_BLOB_FEE"),
-                default_value = "1",
-                value_parser = $crate::GweiParser::parse_value
-            )]
-            pub min_blob_fee: u128,
         }
 
         impl Default for TxManagerCli {
@@ -209,7 +200,7 @@ macro_rules! define_tx_manager_cli {
                     receipt_query_interval: cli.receipt_query_interval,
                     tx_send_timeout: cli.tx_send_timeout,
                     tx_not_in_mempool_timeout: cli.tx_not_in_mempool_timeout,
-                    min_blob_fee: cli.min_blob_fee,
+                    ..$crate::TxManagerConfig::default()
                 };
                 config.validate()?;
                 Ok(config)
@@ -234,7 +225,8 @@ macro_rules! define_tx_manager_cli {
 /// `CHALLENGER_PRIVATE_KEY`.
 ///
 /// The macro also generates:
-/// - Custom `Debug` impl that redacts `private_key`
+/// - Custom `Debug` impl that redacts `private_key` (`--help` likewise never
+///   prints the value of its env var)
 /// - `impl TryFrom<SignerCli> for SignerConfig` that validates and converts
 ///
 /// # Required downstream dependencies
@@ -269,6 +261,7 @@ macro_rules! define_signer_cli {
             #[arg(
                 long = "private-key",
                 env = concat!($prefix, "_", "PRIVATE_KEY"),
+                hide_env_values = true,
                 conflicts_with = "signer_endpoint",
             )]
             pub private_key: Option<String>,

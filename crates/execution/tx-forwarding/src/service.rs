@@ -2,7 +2,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use alloy_eips::Encodable2718;
 use base_execution_txpool::{BasePooledTx, NoExtensions, ValidatedTransactionExtensions};
 use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
 use jsonrpsee::http_client::HttpClientBuilder;
@@ -59,7 +58,6 @@ impl TxForwardingService {
     where
         P: TransactionPool + Clone + Send + 'static,
         P::Transaction: PoolTransaction + BasePooledTx,
-        <P::Transaction as PoolTransaction>::Consensus: Encodable2718,
     {
         self.spawn_with_extensions::<P, NoExtensions>(pool, executor)
     }
@@ -69,7 +67,6 @@ impl TxForwardingService {
     where
         P: TransactionPool + Clone + Send + 'static,
         P::Transaction: PoolTransaction + BasePooledTx,
-        <P::Transaction as PoolTransaction>::Consensus: Encodable2718,
         E: ValidatedTransactionExtensions<P::Transaction>,
     {
         let reader_cancel = CancellationToken::new();
@@ -90,6 +87,7 @@ impl TxForwardingService {
         for builder_url in &self.config.builder_urls {
             let client = match HttpClientBuilder::default()
                 .request_timeout(forwarder_config.request_timeout)
+                .max_request_size(forwarder_config.max_request_size)
                 .build(builder_url.as_str())
             {
                 Ok(client) => client,
@@ -124,7 +122,7 @@ impl TxForwardingService {
             .with_failure_reports(report);
 
             reader_tasks.push(executor.spawn_blocking_task(Box::pin(async move {
-                reader.run();
+                reader.run().await;
             })));
             forwarder_tasks.push(executor.spawn_task(Box::pin(async move {
                 forwarder.run().await;
@@ -164,6 +162,7 @@ impl TxForwardingService {
         for (url, receiver) in destinations {
             let client = HttpClientBuilder::default()
                 .request_timeout(forwarder_config.request_timeout)
+                .max_request_size(forwarder_config.max_request_size)
                 .build(url.as_str())
                 .map_err(|source| ForwardingSetupError::Client {
                     url: url.clone(),
@@ -276,9 +275,10 @@ mod tests {
     use std::{net::SocketAddr, sync::Mutex, time::Duration};
 
     use alloy_primitives::{Address, B256, Bytes};
-    use base_execution_txpool::ValidatedTransaction;
+    use base_execution_txpool::{BasePooledTransaction, ValidatedTransaction};
     use jsonrpsee::{RpcModule, server::Server};
     use reth_tasks::{RuntimeBuilder, RuntimeConfig, TokioConfig};
+    use reth_transaction_pool::noop::NoopTransactionPool;
     use serde_json::Value;
     use tokio::sync::oneshot;
 
@@ -338,6 +338,14 @@ mod tests {
                 Ok::<_, jsonrpsee::types::ErrorObjectOwned>(())
             })
             .unwrap();
+        module
+            .register_method("base_insertValidatedTransactions", |params, received, _| {
+                let (transactions,): (Vec<Value>,) = params.parse()?;
+                let accepted = vec![None::<()>; transactions.len()];
+                received.lock().unwrap().extend(transactions);
+                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(accepted)
+            })
+            .unwrap();
         let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
         let url: Url = format!("http://{}", server.local_addr().unwrap()).parse().unwrap();
         let _handle = server.start(module);
@@ -360,6 +368,25 @@ mod tests {
         assert_eq!(report.task_failures, 0);
         assert!(!report.timed_out);
         assert_eq!(received.lock().unwrap().len(), 2, "both queued requests must be delivered");
+    }
+
+    /// An idle reader (empty pool, free queue) must still notice cancellation, so shutdown is not
+    /// left waiting on it.
+    #[tokio::test]
+    async fn shutdown_stops_an_idle_reader_promptly() {
+        let runtime = test_runtime();
+        let url: Url = "http://127.0.0.1:1".parse().expect("parses as a url");
+        let forwarding = TxForwardingService::new(TxForwardingConfig::new(vec![url]))
+            .spawn(NoopTransactionPool::<BasePooledTransaction>::new(), &runtime);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let report = tokio::time::timeout(Duration::from_secs(2), forwarding.shutdown())
+            .await
+            .expect("shutdown must not wait on an idle reader");
+
+        assert_eq!(report.readers_completed, 1);
+        assert_eq!(report.forwarders_completed, 1);
+        assert!(!report.timed_out);
     }
 
     #[tokio::test]

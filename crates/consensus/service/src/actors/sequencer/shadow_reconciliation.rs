@@ -6,10 +6,9 @@ use std::{
 };
 
 use alloy_primitives::B256;
-use base_common_genesis::{DenimTimestampSchedule, RollupConfig};
+use base_common_genesis::{ChainGenesis, DenimTimestampSchedule, RollupConfig};
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
-use base_consensus_engine::ConsolidateInput;
-use base_protocol::L2BlockInfo;
+use base_protocol::{AttributesWithParent, FromBlockError, L2BlockInfo};
 use tracing::debug;
 
 use crate::{EngineClientError, NodeOperatingMode, SequencerConfig};
@@ -19,7 +18,7 @@ use crate::{EngineClientError, NodeOperatingMode, SequencerConfig};
 pub enum SequencerKind {
     /// Sequences on the canonical chain.
     Regular,
-    /// Stops following canonical inputs after startup catch-up and produces a private chain.
+    /// Syncs through the EL, then drops canonical inputs and produces a private chain.
     Isolated,
     /// Produces private blocks and reconciles them with the canonical chain.
     Shadow,
@@ -36,7 +35,7 @@ impl From<NodeOperatingMode> for SequencerKind {
 }
 
 impl SequencerKind {
-    /// Returns the engine state entered once catch-up completes at the canonical `head`.
+    /// Returns the engine state entered once canonical startup completes at `head`.
     pub fn completed_state(self, head: L2BlockInfo) -> SequencerEngineState {
         match self {
             Self::Regular => SequencerEngineState::Regular,
@@ -53,25 +52,27 @@ impl SequencerKind {
 pub enum SequencerEngineState {
     /// No canonical catch-up or shadow reconciliation routing is active.
     Regular,
-    /// The sequencer is following canonical safe derivation and unsafe gossip.
+    /// The sequencer is following canonical inputs before private block production.
     CatchingUp {
-        /// Rolling canonical unsafe payload buffer shared by follower sequencers.
+        /// Canonical observations, with payloads retained by regular followers and shadows.
         catchup: CanonicalUnsafeCatchup,
     },
     /// Private block production is active and canonical inputs are buffered for reconciliation.
     ShadowActive(Box<ShadowReconciliationGate>),
-    /// An isolated sequencer finished startup catch-up and now drops all canonical inputs so
+    /// An isolated sequencer finished EL sync and now drops all canonical inputs so
     /// they cannot reorg its private chain.
     IsolatedActive,
 }
 
-/// Rolling canonical unsafe payloads retained while safe derivation catches up.
+/// Canonical gossip observations, optionally retaining payloads for ordered catch-up.
 #[derive(Debug)]
 pub struct CanonicalUnsafeCatchup {
     max_payloads: usize,
     payloads: BTreeMap<u64, BaseExecutionPayloadEnvelope>,
     observations: BTreeMap<u64, B256>,
     highest_observed: Option<(u64, B256)>,
+    // Boxing keeps SequencerEngineState and ConfiguredEngineReceiver below Clippy's large-enum limit.
+    latest_observed_head: Option<Box<L2BlockInfo>>,
     faulted: bool,
 }
 
@@ -104,6 +105,7 @@ impl CanonicalUnsafeCatchup {
             payloads: BTreeMap::new(),
             observations: BTreeMap::new(),
             highest_observed: None,
+            latest_observed_head: None,
             faulted: false,
         }
     }
@@ -131,6 +133,20 @@ impl CanonicalUnsafeCatchup {
     /// Retains an authenticated canonical payload in the rolling recent window.
     pub fn buffer_payload(&mut self, envelope: BaseExecutionPayloadEnvelope) {
         let number = envelope.execution_payload.block_number();
+        let observed = self.observations.contains_key(&number);
+        self.observe_payload(&envelope);
+        if self.faulted || observed {
+            return;
+        }
+        self.payloads.insert(number, envelope);
+        while self.payloads.len() > self.max_payloads {
+            self.payloads.pop_first();
+        }
+    }
+
+    /// Records a canonical observation and faults on conflicting hashes at an observed height.
+    pub fn observe_payload(&mut self, envelope: &BaseExecutionPayloadEnvelope) {
+        let number = envelope.execution_payload.block_number();
         let hash = envelope.execution_payload.block_hash();
         if self.faulted {
             return;
@@ -138,6 +154,7 @@ impl CanonicalUnsafeCatchup {
         if let Some(existing_hash) = self.observations.get(&number) {
             if *existing_hash != hash {
                 self.faulted = true;
+                self.latest_observed_head = None;
             }
             return;
         }
@@ -145,13 +162,38 @@ impl CanonicalUnsafeCatchup {
         if self.highest_observed.is_none_or(|(highest, _)| number > highest) {
             self.highest_observed = Some((number, hash));
         }
-        self.payloads.insert(number, envelope);
-        while self.payloads.len() > self.max_payloads {
-            self.payloads.pop_first();
-        }
         while self.observations.len() > self.max_payloads {
             self.observations.pop_first();
         }
+    }
+
+    /// Observes isolated gossip, decoding a probe target only for a new highest observation.
+    ///
+    /// # Errors
+    /// Returns an error when the new highest payload cannot be decoded into an L2 block reference.
+    pub fn observe_isolated_payload(
+        &mut self,
+        envelope: &BaseExecutionPayloadEnvelope,
+        genesis: &ChainGenesis,
+    ) -> Result<(), FromBlockError> {
+        let number = envelope.execution_payload.block_number();
+        if self.faulted || self.highest_observed.is_some_and(|(highest, _)| number <= highest) {
+            self.observe_payload(envelope);
+            return Ok(());
+        }
+        let head = L2BlockInfo::from_payload_and_genesis(
+            envelope.execution_payload.clone(),
+            envelope.parent_beacon_block_root,
+            genesis,
+        )?;
+        self.observe_payload(envelope);
+        self.latest_observed_head = Some(Box::new(head));
+        Ok(())
+    }
+
+    /// Returns the latest decoded gossip head, cleared on conflicting observations.
+    pub fn latest_observed_head(&self) -> Option<L2BlockInfo> {
+        self.latest_observed_head.as_deref().copied()
     }
 
     /// Returns at most `limit` payloads of the contiguous canonical suffix that can extend
@@ -179,6 +221,12 @@ impl CanonicalUnsafeCatchup {
             number = number.saturating_add(1);
         }
         payloads
+    }
+
+    /// Returns whether `head` matches the latest canonical gossip by number and hash.
+    pub fn is_at_latest_observed(&self, head: L2BlockInfo) -> bool {
+        !self.faulted
+            && self.highest_observed == Some((head.block_info.number, head.block_info.hash))
     }
 
     /// Removes payloads acknowledged by the execution engine.
@@ -220,8 +268,8 @@ pub struct CanonicalReconciliationInputs {
     pub shadow_head: L2BlockInfo,
     /// Contiguous authoritative payloads replacing the private branch.
     pub payloads: Vec<BaseExecutionPayloadEnvelope>,
-    /// Safe-head signals deferred while the private branch was active.
-    pub safe_signals: VecDeque<ConsolidateInput>,
+    /// Derived attributes deferred while the private branch was active.
+    pub derived_attributes: VecDeque<Box<AttributesWithParent>>,
     /// Latest finalized block number deferred during the cycle.
     pub finalized_block_number: Option<u64>,
 }
@@ -233,16 +281,16 @@ pub struct ShadowReconciliationGate {
     local_payloads: BTreeMap<u64, BaseExecutionPayloadEnvelope>,
     faulted: bool,
     anchor: L2BlockInfo,
-    safe_signals: VecDeque<ConsolidateInput>,
+    derived_attributes: VecDeque<Box<AttributesWithParent>>,
     latest_finalized: Option<u64>,
 }
 
 impl ShadowReconciliationGate {
     /// Maximum number of inputs retained for one reconciliation cycle.
     pub const MAX_PAYLOADS: usize = SequencerConfig::MAX_SHADOW_BLOCKS_PER_CYCLE as usize;
-    /// Maximum deferred safe signals, independent of the payload-cycle limit because derivation
-    /// catch-up can produce safe signals faster than canonical payload gossip arrives.
-    pub const MAX_SAFE_SIGNALS: usize = 1024;
+    /// Maximum deferred derived attributes, independent of the payload-cycle limit because
+    /// derivation catch-up can produce them faster than canonical payload gossip arrives.
+    pub const MAX_DERIVED_ATTRIBUTES: usize = 1024;
 
     /// Creates an empty gate anchored at the canonical unsafe head.
     pub const fn new(anchor: L2BlockInfo) -> Self {
@@ -251,7 +299,7 @@ impl ShadowReconciliationGate {
             local_payloads: BTreeMap::new(),
             faulted: false,
             anchor,
-            safe_signals: VecDeque::new(),
+            derived_attributes: VecDeque::new(),
             latest_finalized: None,
         }
     }
@@ -288,22 +336,18 @@ impl ShadowReconciliationGate {
         self.local_payloads.entry(number).or_insert_with(|| envelope.clone());
     }
 
-    /// Buffers a deferred safe signal.
-    pub fn buffer_safe_signal(&mut self, signal: ConsolidateInput) {
-        if self.safe_signals.len() >= Self::MAX_SAFE_SIGNALS {
+    /// Buffers deferred derived attributes.
+    pub fn buffer_derived_attributes(&mut self, attributes: Box<AttributesWithParent>) {
+        if self.derived_attributes.len() >= Self::MAX_DERIVED_ATTRIBUTES {
             self.faulted = true;
         } else {
-            self.safe_signals.push_back(signal);
+            self.derived_attributes.push_back(attributes);
         }
     }
 
-    /// Returns whether a safe signal must wait for canonical reconciliation.
-    pub const fn should_defer_safe_signal(&self, signal: &ConsolidateInput) -> bool {
-        let block_number = match signal {
-            ConsolidateInput::Attributes(attributes) => attributes.block_number(),
-            ConsolidateInput::BlockInfo(block_info) => block_info.block_info.number,
-        };
-        block_number > self.anchor.block_info.number
+    /// Returns whether derived attributes must wait for canonical reconciliation.
+    pub const fn should_defer_derived_attributes(&self, attributes: &AttributesWithParent) -> bool {
+        attributes.block_number() > self.anchor.block_info.number
     }
 
     /// Records the latest finalized block.
@@ -391,7 +435,7 @@ impl ShadowReconciliationGate {
         Ok(Some(CanonicalReconciliationInputs {
             shadow_head,
             payloads,
-            safe_signals: std::mem::take(&mut self.safe_signals),
+            derived_attributes: std::mem::take(&mut self.derived_attributes),
             finalized_block_number: self.latest_finalized,
         }))
     }
@@ -401,7 +445,7 @@ impl ShadowReconciliationGate {
         self.payloads.retain(|number, _| *number > head.block_info.number);
         self.local_payloads.retain(|number, _| *number > head.block_info.number);
         self.anchor = head;
-        self.safe_signals.clear();
+        self.derived_attributes.clear();
         self.latest_finalized = None;
     }
 
@@ -409,7 +453,7 @@ impl ShadowReconciliationGate {
     pub fn clear(&mut self) {
         self.payloads.clear();
         self.local_payloads.clear();
-        self.safe_signals.clear();
+        self.derived_attributes.clear();
         self.latest_finalized = None;
         self.faulted = false;
     }
@@ -425,10 +469,11 @@ impl ShadowReconciliationGate {
 mod tests {
     use alloy_primitives::{Address, B256, Bloom, U256};
     use alloy_rpc_types_engine::ExecutionPayloadV1;
+    use base_common_consensus::BaseTxEnvelope;
     use base_common_genesis::{BaseUpgradeConfig, RollupConfig, UpgradeConfig};
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadEnvelope};
-    use base_consensus_engine::{ConsolidateInput, test_utils::TestAttributesBuilder};
-    use base_protocol::{BlockInfo, L2BlockInfo};
+    use base_consensus_engine::test_utils::{TestAttributesBuilder, encoded_l1_info_deposit_tx};
+    use base_protocol::{BlockInfo, L1BlockInfoBedrock, L2BlockInfo};
     use rstest::rstest;
 
     use super::{CanonicalUnsafeCatchup, ShadowReconciliationGate};
@@ -482,6 +527,80 @@ mod tests {
     }
 
     #[test]
+    fn latest_observed_requires_exact_canonical_head_without_safe_derivation() {
+        let mut catchup = CanonicalUnsafeCatchup::default();
+        catchup.observe_payload(&payload(500, B256::with_last_byte(14), B256::with_last_byte(15)));
+        assert!(!catchup.is_at_latest_observed(head(10, B256::with_last_byte(10))));
+        assert!(!catchup.is_at_latest_observed(head(500, B256::with_last_byte(99))));
+        assert!(catchup.is_at_latest_observed(head(500, B256::with_last_byte(15))));
+        assert!(catchup.payloads.is_empty());
+    }
+
+    enum ExpectedObservedHead {
+        Incoming,
+        Initial,
+    }
+
+    #[rstest]
+    #[case::new_highest(501, false, false, Some(ExpectedObservedHead::Incoming))]
+    #[case::duplicate(500, false, false, Some(ExpectedObservedHead::Initial))]
+    #[case::older(499, false, false, Some(ExpectedObservedHead::Initial))]
+    #[case::conflict(500, true, false, None)]
+    #[case::undecodable(501, false, true, Some(ExpectedObservedHead::Initial))]
+    fn isolated_target_tracks_accepted_observations(
+        #[case] number: u64,
+        #[case] conflicting: bool,
+        #[case] undecodable: bool,
+        #[case] expected: Option<ExpectedObservedHead>,
+    ) {
+        let canonical_payload = |number, timestamp_offset| {
+            let BaseExecutionPayload::V1(mut raw) =
+                payload(number, B256::ZERO, B256::ZERO).execution_payload
+            else {
+                panic!("V1 fixture");
+            };
+            raw.transactions = vec![encoded_l1_info_deposit_tx(L1BlockInfoBedrock::default())];
+            let mut block =
+                BaseExecutionPayload::V1(raw).try_into_block::<BaseTxEnvelope>().unwrap();
+            block.header.timestamp += timestamp_offset;
+            let head =
+                L2BlockInfo::from_block_and_genesis(&block, &RollupConfig::default().genesis)
+                    .unwrap();
+            (
+                BaseExecutionPayloadEnvelope {
+                    execution_payload: BaseExecutionPayload::from_block_unchecked(
+                        block.hash_slow(),
+                        &block,
+                    )
+                    .0,
+                    parent_beacon_block_root: None,
+                },
+                head,
+            )
+        };
+        let mut catchup = CanonicalUnsafeCatchup::default();
+        let (initial, initial_head) = canonical_payload(500, 0);
+        catchup.observe_isolated_payload(&initial, &RollupConfig::default().genesis).unwrap();
+        assert_eq!(catchup.latest_observed_head(), Some(initial_head));
+        let (mut incoming, incoming_head) = canonical_payload(number, u64::from(conflicting));
+        if undecodable {
+            let BaseExecutionPayload::V1(raw) = &mut incoming.execution_payload else {
+                panic!("V1 fixture");
+            };
+            raw.transactions.clear();
+        }
+
+        let result = catchup.observe_isolated_payload(&incoming, &RollupConfig::default().genesis);
+
+        let expected = expected.map(|head| match head {
+            ExpectedObservedHead::Incoming => incoming_head,
+            ExpectedObservedHead::Initial => initial_head,
+        });
+        assert_eq!(result.is_err(), undecodable);
+        assert_eq!(catchup.latest_observed_head(), expected);
+    }
+
+    #[test]
     fn catchup_retains_rolling_latest_payload_window() {
         let mut catchup = CanonicalUnsafeCatchup::default();
         let mut parent = B256::ZERO;
@@ -528,7 +647,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::denim_default(RollupConfig::default(), 3_000)]
+    #[case::zero_block_time(RollupConfig::default(), 3_000)]
     #[case::legacy_block_time(rollup_config(2, None), 300)]
     #[case::denim_scheduled(rollup_config(2, Some(1_000)), 3_000)]
     #[case::block_time_longer_than_window(rollup_config(601, None), 1)]
@@ -757,19 +876,15 @@ mod tests {
     }
 
     #[test]
-    fn only_defers_safe_signals_above_canonical_anchor() {
+    fn only_defers_derived_attributes_above_canonical_anchor() {
         let gate = ShadowReconciliationGate::new(head(10, B256::ZERO));
 
-        assert!(
-            !gate.should_defer_safe_signal(&ConsolidateInput::BlockInfo(head(10, B256::ZERO,)))
-        );
-        assert!(gate.should_defer_safe_signal(&ConsolidateInput::BlockInfo(head(11, B256::ZERO,))));
-        assert!(!gate.should_defer_safe_signal(&ConsolidateInput::Attributes(Box::new(
-            TestAttributesBuilder::new().with_parent(head(9, B256::ZERO)).build(),
-        ))));
-        assert!(gate.should_defer_safe_signal(&ConsolidateInput::Attributes(Box::new(
-            TestAttributesBuilder::new().with_parent(head(10, B256::ZERO)).build(),
-        ))));
+        assert!(!gate.should_defer_derived_attributes(
+            &TestAttributesBuilder::new().with_parent(head(9, B256::ZERO)).build()
+        ));
+        assert!(gate.should_defer_derived_attributes(
+            &TestAttributesBuilder::new().with_parent(head(10, B256::ZERO)).build()
+        ));
     }
 
     #[test]
@@ -783,14 +898,16 @@ mod tests {
     }
 
     #[test]
-    fn safe_signal_capacity_is_independent_of_payload_capacity() {
+    fn derived_attributes_capacity_is_independent_of_payload_capacity() {
         let mut gate = ShadowReconciliationGate::new(L2BlockInfo::default());
         for number in 1..=ShadowReconciliationGate::MAX_PAYLOADS as u64 + 1 {
-            gate.buffer_safe_signal(ConsolidateInput::BlockInfo(head(number, B256::ZERO)));
+            gate.buffer_derived_attributes(Box::new(
+                TestAttributesBuilder::new().with_parent(head(number - 1, B256::ZERO)).build(),
+            ));
         }
 
         assert!(!gate.faulted);
-        assert_eq!(gate.safe_signals.len(), ShadowReconciliationGate::MAX_PAYLOADS + 1);
+        assert_eq!(gate.derived_attributes.len(), ShadowReconciliationGate::MAX_PAYLOADS + 1);
     }
 
     #[test]

@@ -1,12 +1,12 @@
-//! ABI definitions for the EIP-8130 2D nonce manager precompile.
+//! ABI definitions for the Base transaction 2D nonce manager precompile.
 
 use alloy_sol_types::sol;
 
 sol! {
-    /// EIP-8130 2D nonce manager ABI.
+    /// Base transaction 2D nonce manager ABI.
     ///
     /// Exposes the per-`(account, nonceKey)` sequence nonces that enable
-    /// concurrent EIP-8130 transaction execution. Nonce key `0` is reserved for
+    /// concurrent Base transaction execution. Nonce key `0` is reserved for
     /// the protocol nonce and is stored in account state rather than here, so it
     /// is not readable through this precompile.
     interface INonceManager {
@@ -19,8 +19,12 @@ sol! {
         /// Nonce key `0` is the protocol nonce and is not served by this precompile.
         error ProtocolNonceNotSupported();
 
-        /// Nonce key `0` is reserved for the protocol nonce and cannot be incremented here.
+        /// Nonce key `0` (the protocol nonce) or `NONCE_KEY_MAX` (nonce-free mode)
+        /// has no sequence to increment here.
         error InvalidNonceKey();
+
+        /// A nonce-free replay identifier is zero, the replay ring's empty-slot sentinel.
+        error InvalidReplayId();
 
         /// The 2D nonce for the `(account, nonceKey)` channel is already at its maximum.
         error NonceOverflow();
@@ -33,9 +37,6 @@ sol! {
 
         /// The expiring-nonce ring buffer is full of unexpired entries and cannot accept more.
         error ExpiringNonceSetFull();
-
-        /// Emitted when the 2D nonce for `(account, nonceKey)` is incremented to `newNonce`.
-        event NonceIncremented(address indexed account, uint256 indexed nonceKey, uint64 newNonce);
 
         /// Returns the current 2D nonce for `account` at `nonceKey`.
         ///

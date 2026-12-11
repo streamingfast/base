@@ -16,9 +16,9 @@ pub use batch::{
     BatchTransaction, BatchType, BatchValidationProvider, BatchValidity, BatchWithInclusionBlock,
     DecompressionError, RawSpanBatch, SingleBatch, SpanBatch, SpanBatchBits,
     SpanBatchEip1559TransactionData, SpanBatchEip2930TransactionData,
-    SpanBatchEip7702TransactionData, SpanBatchEip8130TransactionData, SpanBatchElement,
-    SpanBatchError, SpanBatchLegacyTransactionData, SpanBatchPayload, SpanBatchPrefix,
-    SpanBatchTransactionData, SpanBatchTransactions, SpanDecodingError,
+    SpanBatchEip7702TransactionData, SpanBatchElement, SpanBatchError,
+    SpanBatchLegacyTransactionData, SpanBatchPayload, SpanBatchPrefix, SpanBatchTransactionData,
+    SpanBatchTransactions, SpanBatchTxBaseTransactionData, SpanDecodingError,
 };
 
 mod brotli;
@@ -31,7 +31,7 @@ mod errors;
 pub use errors::BaseBlockConversionError;
 
 mod block;
-pub use block::{BlockInfo, FromBlockError, L2BlockInfo};
+pub use block::{BlockInfo, FromBlockError, L2BlockInfo, L2BlockMetadata};
 
 mod frame;
 pub use frame::{

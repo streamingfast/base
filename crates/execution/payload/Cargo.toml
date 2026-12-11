@@ -18,6 +18,7 @@ reth-tasks.workspace = true
 reth-chainspec.workspace = true
 reth-storage-api.workspace = true
 reth-engine-tree.workspace = true
+reth-trie-common.workspace = true
 reth-payload-util.workspace = true
 reth-trie-parallel.workspace = true
 reth-execution-types.workspace = true
@@ -30,7 +31,6 @@ reth-payload-primitives.workspace = true
 reth-basic-payload-builder.workspace = true
 reth-payload-builder-primitives.workspace = true
 reth-revm = { workspace = true, features = ["witness"] }
-reth-trie-common.workspace = true
 
 # op-reth
 base-bundles.workspace = true
@@ -39,7 +39,7 @@ base-common-evm.workspace = true
 base-execution-evm.workspace = true
 base-execution-firehose.workspace = true
 base-execution-txpool.workspace = true
-base-execution-eip8130.workspace = true
+base-execution-base-tx.workspace = true
 base-observability-events.workspace = true
 
 # ethereum
@@ -58,26 +58,57 @@ base-common-rpc-types-engine = { workspace = true, features = ["serde", "reth"] 
 # misc
 serde.workspace = true
 tracing.workspace = true
+parking_lot.workspace = true
 thiserror.workspace = true
-derive_more.workspace = true
 serde_json.workspace = true
-moka = { workspace = true, features = ["sync"] }
+derive_more.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 metrics = { workspace = true, optional = true }
-parking_lot.workspace = true
-clap = { workspace = true, optional = true, features = ["derive"] }
+moka = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+rstest.workspace = true
 reth-provider.workspace = true
+crossbeam-channel.workspace = true
 reth-ethereum-forks.workspace = true
-metrics-exporter-prometheus.workspace = true
 base-execution-chainspec.workspace = true
+metrics-exporter-prometheus.workspace = true
 reth-revm = { workspace = true, features = ["test-utils"] }
 base-observability-events = { workspace = true, features = ["test-utils"] }
 criterion.workspace = true
+tempfile.workspace = true
+iai-callgrind.workspace = true
+
+[[bench]]
+name = "resource_metering"
+harness = false
 
 [[bench]]
 name = "validity_conditions"
+harness = false
+
+[[bench]]
+name = "native_build_loop"
+harness = false
+
+[[bench]]
+name = "native_build_loop_iai"
+harness = false
+
+[[bench]]
+name = "native_candidate_scan"
+harness = false
+
+[[bench]]
+name = "native_candidate_scan_iai"
+harness = false
+
+[[bench]]
+name = "validity_conditions_iai"
+harness = false
+
+[[bench]]
+name = "rejection_cache"
 harness = false
 
 [[bench]]
@@ -90,7 +121,6 @@ harness = false
 
 [features]
 default = [ "metrics" ]
-clap = [ "dep:clap" ]
 metrics = [
 	"base-common-evm/metrics",
 	"base-metrics/metrics",

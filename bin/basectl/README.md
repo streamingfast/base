@@ -2,7 +2,7 @@
 
 `basectl` is the operator console for Base infrastructure. It combines interactive terminal
 dashboards with scriptable commands to inspect blocks, node sync, peers, transaction pools,
-Flashblocks, data availability, pods, upgrades, and proofs; diagnose node health; and safely
+data availability, pods, upgrades, and proofs; diagnose node health; and safely
 operate HA conductor and sequencer clusters across mainnet, Sepolia, and local devnets.
 
 If you run, debug, or automate Base infrastructure, this README documents the RPC access each command needs, human and JSON output modes, configuration and discovery behavior, and the confirmation and partial-failure semantics of state-changing operations.
@@ -17,7 +17,7 @@ Global options:
 
 | Flag                    | Default   | Description                                                                                                                                                                                                                                                                 |
 | ----------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-c, --config <CONFIG>` | `mainnet` | Chain config: `mainnet`, `sepolia`, `devnet`, or a path to a config file                                                                                                                                                                                                    |
+| `-c, --config <CONFIG>` | `mainnet` | Chain config: `mainnet`, `sepolia`, `devnet`, or a path to a config file. Set via `BASECTL_CONFIG`.                                                                                                                                                                                                    |
 | `--conductor-rpc <URL>` |           | Bootstrap conductor JSON-RPC URL for runtime cluster discovery when the chain config has no hardcoded conductor list. Used by `basectl conductor` and `basectl sequencer`. If omitted, basectl uses `discovery.bootstrap_rpc` from config. Set via `BASECTL_CONDUCTOR_RPC`. |
 
 The built-in mainnet and Sepolia configs target a local node at
@@ -37,12 +37,17 @@ non-input view to switch the EL between the configured `rpc` and `public_rpc`;
 the CL endpoint is unchanged. Switching rebuilds the active monitors so their
 background requests reconnect to the selected EL endpoint.
 
+The command center and DA monitor follow new L2 blocks with an
+`eth_subscribe("newHeads")` WebSocket subscription on `el_ws_rpc`, or on `rpc`
+with a `ws://`/`wss://` scheme when `el_ws_rpc` is unset. If the WebSocket is
+unavailable they poll `eth_blockNumber` over HTTP every 200ms and retry the
+WebSocket every 30 seconds. The L2 blocks panel title shows `WS` or `Poll`.
+
 | Command                  | Alias | Description                                      |
 | ------------------------ | ----- | ------------------------------------------------ |
 | `monitor`                |       | TUI Home view                                    |
 | `monitor conductor`      | `co`  | HA conductor cluster monitor                     |
 | `monitor da`             | `d`   | DA backlog monitor                               |
-| `monitor flashblocks`    | `f`   | Flashblocks TUI monitor                          |
 | `monitor command-center` | `cc`  | Combined command center view                     |
 | `monitor upgrades`       | `u`   | Network upgrade activation countdown and history |
 | `monitor config`         | `c`   | Chain configuration view                         |
@@ -247,6 +252,12 @@ Conductor inspection and control commands for HA sequencer clusters.
   node in the cluster.
 - `basectl conductor unpause-all` resumes op-conductor's control loop on every
   node in the cluster.
+- `basectl conductor transfer propose --to <TARGET> --reason <TEXT>`,
+  `transfer status <ID> [--json]`, and `transfer execute <ID>` use an optional
+  approval gateway; proposals are approved by a different operator at the
+  review URL the gateway returns. When a gateway is configured,
+  `transfer-leader` is refused. See the
+  [`basectl-cli` README](../../crates/infra/basectl/README.md).
 
 Conductor commands use the selected config's hardcoded `conductors` list when
 present. Otherwise they discover the cluster via the `--conductor-rpc` bootstrap
@@ -391,11 +402,6 @@ detection fails or the chain is unsupported. The external CL check also needs
 | `--safe-recency-fail-blocks <BLOCKS>` | Safe-head lag behind unsafe head above which doctor fails. Default `300`.                                                                        |
 | `--json`                              | Emit a humanized JSON report with `inputs`, `summary`, and `checks` instead of pretty text.                                                      |
 
-### `basectl flashblocks`
-
-Streams live flashblocks as newline-delimited JSON to stdout. For the
-interactive view, use `basectl monitor flashblocks`.
-
 ### `basectl proofs`
 
 Submits and inspects ZK proof requests on the internal prover service, used to
@@ -536,13 +542,6 @@ basectl -c devnet monitor
 
 # Open the conductor view directly
 basectl monitor conductor
-```
-
-### `basectl flashblocks`
-
-```sh
-# Stream flashblocks as JSONL on sepolia
-basectl -c sepolia flashblocks
 ```
 
 ### `basectl block`

@@ -1,4 +1,4 @@
-//! Transaction submission pipeline with preparation, signing, and sending stages.
+//! Transaction submission pipeline: sender workers draining a queue of signed batches.
 
 use std::{
     collections::HashMap,
@@ -7,21 +7,18 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use alloy_consensus::transaction::SignableTransaction;
+use alloy_consensus::{TxEip1559, transaction::SignableTransaction};
 use alloy_eips::Encodable2718;
-use alloy_network::{Ethereum, TransactionBuilder};
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U256};
-use alloy_provider::RootProvider;
-use alloy_rpc_types::TransactionRequest;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
+use base_common_consensus::{Call, TxBase, TxBaseSigned};
 use base_execution_txpool::{ValidityAuthorization, ValidityPredicate};
-use base_tx_manager::NonceManager;
 use tokio::{
-    sync::{Mutex, Semaphore, mpsc},
+    sync::{Semaphore, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -34,15 +31,11 @@ use crate::{
     rpc::{BatchRpcClient, BatchSendResult, SubmitItem},
 };
 
-/// Number of signer tasks per submission RPC.
-pub const SIGNER_WORKERS_PER_RPC: usize = 10;
 /// Number of sender tasks per submission RPC.
 pub const SENDER_WORKERS_PER_RPC: usize = 10;
-/// Maximum signer task count.
-pub const MAX_SIGNER_WORKER_COUNT: usize = 32;
 /// Maximum sender task count.
 pub const MAX_SENDER_WORKER_COUNT: usize = 64;
-/// Number of queued prepared or signed batches allowed before backpressure.
+/// Number of queued signed batches allowed before backpressure.
 pub const SUBMIT_BATCH_QUEUE_BUFFER: usize = 4096;
 /// Maximum send attempts for signed transaction batches.
 pub const SUBMIT_MAX_ATTEMPTS: u32 = 5;
@@ -93,8 +86,9 @@ impl SubmitCohort {
     pub const fn to_metric_label(self) -> crate::metrics::SubmitCohortLabel {
         match self {
             Self::Plain => crate::metrics::SubmitCohortLabel::Plain,
-            Self::ValidityPass | Self::ValidityPassPriorityLead => {
-                crate::metrics::SubmitCohortLabel::ValidityPass
+            Self::ValidityPass => crate::metrics::SubmitCohortLabel::ValidityPass,
+            Self::ValidityPassPriorityLead => {
+                crate::metrics::SubmitCohortLabel::ValidityPassPriorityLead
             }
         }
     }
@@ -192,6 +186,8 @@ impl GasPricer {
 /// A transaction request ready for nonce assignment and signing.
 #[derive(Debug, Clone)]
 pub struct PreparedTransaction {
+    /// Sign a native EIP-8430 EOA self-pay envelope rather than EIP-1559.
+    pub native: bool,
     /// Sender address.
     pub from: Address,
     /// Optional destination address. `None` represents contract creation.
@@ -211,7 +207,7 @@ pub struct PreparedTransaction {
     pub cohort: SubmitCohort,
 }
 
-/// Submission events emitted by signer and sender stages.
+/// Submission events emitted by sender workers.
 #[derive(Debug)]
 pub enum SubmitEvent {
     /// Transaction was accepted by a submission RPC.
@@ -273,6 +269,8 @@ pub struct SignedTransaction {
     pub nonce: u64,
     /// Gas reserved by the transaction.
     pub gas_limit: u64,
+    /// Priority fee per gas the transaction was signed with.
+    pub priority_fee: u128,
     /// Calibrated execution gas used for pacing.
     pub estimated_gas: u64,
     /// Resolved validity predicates transported with the transaction. Empty for
@@ -307,29 +305,6 @@ impl SignedTransaction {
                 })?,
         );
         Ok(())
-    }
-}
-
-/// A batch of prepared transactions.
-#[derive(Debug)]
-pub struct PreparedBatch {
-    /// Stable batch id used for logging and endpoint sharding.
-    pub id: u64,
-    /// Latest base fee snapshot used to derive `maxFeePerGas` while signing.
-    pub base_fee: u128,
-    /// Prepared transactions.
-    pub txs: Vec<PreparedTransaction>,
-}
-
-impl PreparedBatch {
-    /// Returns the number of transactions in the batch.
-    pub const fn len(&self) -> usize {
-        self.txs.len()
-    }
-
-    /// Returns true when the batch has no transactions.
-    pub const fn is_empty(&self) -> bool {
-        self.txs.is_empty()
     }
 }
 
@@ -379,8 +354,8 @@ pub enum BatchTxError {
 
 /// A bounded queue with pending batch accounting.
 pub struct PipelineQueue<T> {
-    /// Queue receiver shared by workers.
-    pub receiver: Mutex<mpsc::Receiver<T>>,
+    /// Multi-consumer queue receiver shared by workers.
+    pub receiver: async_channel::Receiver<T>,
     /// Number of queued or in-progress batches.
     pub pending_batches: AtomicU64,
 }
@@ -395,49 +370,13 @@ impl<T> fmt::Debug for PipelineQueue<T> {
 
 impl<T> PipelineQueue<T> {
     /// Creates a queue wrapper.
-    pub fn new(receiver: mpsc::Receiver<T>) -> Self {
-        Self { receiver: Mutex::new(receiver), pending_batches: AtomicU64::new(0) }
+    pub const fn new(receiver: async_channel::Receiver<T>) -> Self {
+        Self { receiver, pending_batches: AtomicU64::new(0) }
     }
 
     /// Returns queued plus in-progress batch count.
     pub fn pending_batches(&self) -> u64 {
         self.pending_batches.load(Ordering::SeqCst)
-    }
-}
-
-/// Shared signer stage context.
-#[derive(Clone)]
-pub struct SignerContext {
-    /// Cached private key signers by address.
-    pub signers: Arc<HashMap<Address, PrivateKeySigner>>,
-    /// Nonce managers by sender address.
-    pub nonce_managers: Arc<HashMap<Address, NonceManager<RootProvider<Ethereum>>>>,
-    /// Events emitted to the runner.
-    pub submit_event_tx: mpsc::Sender<SubmitEvent>,
-    /// Chain ID used for signing.
-    pub chain_id: u64,
-    /// Maximum allowed gas price.
-    pub max_gas_price: u128,
-    /// Priority-tip multiplier for the validity priority-lead cohort.
-    pub validity_priority_lead_multiplier: u128,
-    /// Priority-tip divisor for validity-cohort measured transactions.
-    pub validity_priority_fee_divisor: u128,
-    /// Sender for signed batches.
-    pub signed_batch_tx: mpsc::Sender<SignedBatch>,
-    /// Signed queue accounting.
-    pub signed_queue: Arc<PipelineQueue<SignedBatch>>,
-}
-
-impl fmt::Debug for SignerContext {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SignerContext")
-            .field("signers", &self.signers.len())
-            .field("nonce_managers", &self.nonce_managers.len())
-            .field("chain_id", &self.chain_id)
-            .field("max_gas_price", &self.max_gas_price)
-            .field("validity_priority_lead_multiplier", &self.validity_priority_lead_multiplier)
-            .field("validity_priority_fee_divisor", &self.validity_priority_fee_divisor)
-            .finish_non_exhaustive()
     }
 }
 
@@ -474,28 +413,19 @@ impl fmt::Debug for SenderContext {
 
 /// Running submission pipeline.
 pub struct SubmissionPipeline {
-    prepared_batch_tx: Option<mpsc::Sender<PreparedBatch>>,
-    signed_batch_tx: Option<mpsc::Sender<SignedBatch>>,
-    prepared_queue: Arc<PipelineQueue<PreparedBatch>>,
+    signed_batch_tx: Option<async_channel::Sender<SignedBatch>>,
     signed_queue: Arc<PipelineQueue<SignedBatch>>,
     shutdown: CancellationToken,
-    signer_workers: Vec<JoinHandle<()>>,
     sender_workers: Vec<JoinHandle<()>>,
 }
 
-/// Runtime configuration for submission pipeline workers and signing.
+/// Runtime configuration for submission pipeline workers.
 #[derive(Debug, Clone, Copy)]
 pub struct PipelineStartConfig {
     /// Sidecar signing strategy during staged rollout.
     pub validity_signing: ValiditySigningMode,
-    /// Chain ID used for transaction signing.
+    /// Chain ID of the signed transactions, used for validity sidecar authorization.
     pub chain_id: u64,
-    /// Maximum allowed gas price.
-    pub max_gas_price: u128,
-    /// Priority-tip multiplier for the validity priority-lead cohort.
-    pub validity_priority_lead_multiplier: u128,
-    /// Priority-tip divisor for validity-cohort measured transactions.
-    pub validity_priority_fee_divisor: u128,
     /// Optional cap on concurrent outbound submission RPC requests across all
     /// sender workers and per-batch RPC chunks. `None` leaves those requests
     /// unconstrained by a shared semaphore.
@@ -505,61 +435,30 @@ pub struct PipelineStartConfig {
 impl fmt::Debug for SubmissionPipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SubmissionPipeline")
-            .field("prepared_queue", &self.prepared_queue)
             .field("signed_queue", &self.signed_queue)
-            .field("signer_workers", &self.signer_workers.len())
             .field("sender_workers", &self.sender_workers.len())
             .finish_non_exhaustive()
     }
 }
 
 impl SubmissionPipeline {
-    /// Starts the signer and sender stages.
+    /// Starts the sender workers.
     pub fn start(
         signers: Arc<HashMap<Address, PrivateKeySigner>>,
-        nonce_managers: Arc<HashMap<Address, NonceManager<RootProvider<Ethereum>>>>,
         submission_batch_rpcs: Arc<Vec<BatchRpcClient>>,
         results_tracker: ResultsTracker,
         submit_event_tx: mpsc::Sender<SubmitEvent>,
         config: PipelineStartConfig,
     ) -> Self {
-        let (prepared_batch_tx, prepared_batch_rx) =
-            mpsc::channel::<PreparedBatch>(SUBMIT_BATCH_QUEUE_BUFFER);
-        let (signed_batch_tx, signed_batch_rx) =
-            mpsc::channel::<SignedBatch>(SUBMIT_BATCH_QUEUE_BUFFER);
-        let prepared_queue = Arc::new(PipelineQueue::new(prepared_batch_rx));
+        let (signed_batch_tx, signed_batch_rx) = async_channel::bounded(SUBMIT_BATCH_QUEUE_BUFFER);
         let signed_queue = Arc::new(PipelineQueue::new(signed_batch_rx));
         let shutdown = CancellationToken::new();
-        let signer_worker_count = Self::signer_worker_count(
-            submission_batch_rpcs.len(),
-            config.max_concurrent_submit_requests,
-        );
         let sender_worker_count = Self::sender_worker_count(
             submission_batch_rpcs.len(),
             config.max_concurrent_submit_requests,
         );
         let submit_request_limiter =
             config.max_concurrent_submit_requests.map(|max| Arc::new(Semaphore::new(max.max(1))));
-
-        let mut signer_workers = Vec::with_capacity(signer_worker_count);
-        for worker_id in 0..signer_worker_count {
-            let ctx = SignerContext {
-                signers: Arc::clone(&signers),
-                nonce_managers: Arc::clone(&nonce_managers),
-                submit_event_tx: submit_event_tx.clone(),
-                chain_id: config.chain_id,
-                max_gas_price: config.max_gas_price,
-                validity_priority_lead_multiplier: config.validity_priority_lead_multiplier,
-                validity_priority_fee_divisor: config.validity_priority_fee_divisor,
-                signed_batch_tx: signed_batch_tx.clone(),
-                signed_queue: Arc::clone(&signed_queue),
-            };
-            let queue = Arc::clone(&prepared_queue);
-            let shutdown = shutdown.clone();
-            signer_workers.push(tokio::spawn(async move {
-                Self::signer_worker(worker_id, ctx, queue, shutdown).await;
-            }));
-        }
 
         let mut sender_workers = Vec::with_capacity(sender_worker_count);
         for _ in 0..sender_worker_count {
@@ -579,27 +478,7 @@ impl SubmissionPipeline {
             }));
         }
 
-        Self {
-            prepared_batch_tx: Some(prepared_batch_tx),
-            signed_batch_tx: Some(signed_batch_tx),
-            prepared_queue,
-            signed_queue,
-            shutdown,
-            signer_workers,
-            sender_workers,
-        }
-    }
-
-    /// Returns signer worker count for a submission RPC count and request limit.
-    pub fn signer_worker_count(
-        submission_rpc_count: usize,
-        max_concurrent_submit_requests: Option<usize>,
-    ) -> usize {
-        let endpoint_workers =
-            (submission_rpc_count * SIGNER_WORKERS_PER_RPC).clamp(1, MAX_SIGNER_WORKER_COUNT);
-        max_concurrent_submit_requests
-            .map_or(endpoint_workers, |request_limit| endpoint_workers.max(request_limit))
-            .clamp(1, MAX_SIGNER_WORKER_COUNT)
+        Self { signed_batch_tx: Some(signed_batch_tx), signed_queue, shutdown, sender_workers }
     }
 
     /// Returns sender worker count for a submission RPC count and request limit.
@@ -612,25 +491,6 @@ impl SubmissionPipeline {
         max_concurrent_submit_requests
             .map_or(endpoint_workers, |request_limit| endpoint_workers.max(request_limit))
             .clamp(1, MAX_SENDER_WORKER_COUNT)
-    }
-
-    /// Enqueues a prepared batch for signing.
-    pub async fn enqueue_prepared(
-        &self,
-        batch: PreparedBatch,
-    ) -> std::result::Result<(), PreparedBatch> {
-        let Some(tx) = &self.prepared_batch_tx else {
-            return Err(batch);
-        };
-
-        self.prepared_queue.pending_batches.fetch_add(1, Ordering::SeqCst);
-        match tx.send(batch).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.prepared_queue.pending_batches.fetch_sub(1, Ordering::SeqCst);
-                Err(e.0)
-            }
-        }
     }
 
     /// Enqueues a signed batch for sending.
@@ -649,50 +509,24 @@ impl SubmissionPipeline {
         }
     }
 
-    /// Closes direct input to both stages after generation is complete.
-    ///
-    /// Signer workers retain their signed-stage senders until the prepared queue drains, then
-    /// sender workers terminate naturally after the signed queue drains.
+    /// Closes direct input after generation is complete; sender workers terminate naturally
+    /// after the signed queue drains.
     pub fn close_input(&mut self) {
-        self.prepared_batch_tx = None;
         self.signed_batch_tx = None;
     }
 
-    /// Returns queued plus in-progress prepared and signed batch count.
+    /// Returns queued plus in-progress signed batch count.
     pub fn pending_batches(&self) -> u64 {
-        self.prepared_queue.pending_batches() + self.signed_queue.pending_batches()
+        self.signed_queue.pending_batches()
     }
 
-    /// Closes both queues and summarizes queued-but-not-started batch failures.
-    pub async fn close_and_fail_queued(&self, reason: &'static str) -> QueuedSubmitFailures {
+    /// Closes the queue and summarizes queued-but-not-started batch failures.
+    pub fn close_and_fail_queued(&self, reason: &'static str) -> QueuedSubmitFailures {
         self.shutdown.cancel();
         let mut failures = QueuedSubmitFailures::new(reason);
-        let abandoned_prepared = {
-            let mut receiver = self.prepared_queue.receiver.lock().await;
-            receiver.close();
-            let mut batches = Vec::new();
-            while let Ok(batch) = receiver.try_recv() {
-                batches.push(batch);
-            }
-            batches
-        };
-        for batch in abandoned_prepared {
-            self.prepared_queue.pending_batches.fetch_sub(1, Ordering::SeqCst);
-            for prepared in batch.txs {
-                failures.record(prepared.from);
-            }
-        }
-
-        let abandoned_signed = {
-            let mut receiver = self.signed_queue.receiver.lock().await;
-            receiver.close();
-            let mut batches = Vec::new();
-            while let Ok(batch) = receiver.try_recv() {
-                batches.push(batch);
-            }
-            batches
-        };
-        for batch in abandoned_signed {
+        let receiver = &self.signed_queue.receiver;
+        receiver.close();
+        while let Ok(batch) = receiver.try_recv() {
             self.signed_queue.pending_batches.fetch_sub(1, Ordering::SeqCst);
             for signed in batch.txs {
                 failures.record(signed.from);
@@ -706,7 +540,7 @@ impl SubmissionPipeline {
         self.shutdown.cancel();
 
         let deadline = Instant::now() + timeout;
-        for mut worker in self.signer_workers.drain(..).chain(self.sender_workers.drain(..)) {
+        for mut worker in self.sender_workers.drain(..) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 warn!("submission worker shutdown deadline elapsed, aborting");
@@ -793,10 +627,8 @@ impl SubmissionPipeline {
         target.min(max_gas_price)
     }
 
-    /// Signs `prepared` at the given nonce and EIP-1559 [`Fees`], without allocating a
-    /// nonce or touching a [`SignerContext`]. Shared by the batch signer stage
-    /// ([`Self::sign_prepared`]) and any caller building a transaction outside the
-    /// pipeline (e.g. setup/funding/draining flows) so there is exactly one
+    /// Signs `prepared` at the given nonce and EIP-1559 [`Fees`]. Shared by the presign
+    /// producer and setup flows such as gas calibration, so there is exactly one
     /// request-building and signing implementation.
     pub fn sign_at_nonce(
         signer: &PrivateKeySigner,
@@ -805,22 +637,62 @@ impl SubmissionPipeline {
         nonce: u64,
         fees: Fees,
     ) -> Result<SignedTransaction> {
-        let mut tx = TransactionRequest::default()
-            .with_from(prepared.from)
-            .with_value(prepared.value)
-            .with_input(prepared.data.clone())
-            .with_nonce(nonce)
-            .with_chain_id(chain_id)
-            .with_max_fee_per_gas(fees.max_fee)
-            .with_max_priority_fee_per_gas(fees.priority_fee)
-            .with_gas_limit(prepared.gas_limit);
-        if let Some(to) = prepared.to {
-            tx = tx.with_to(to);
+        if prepared.native {
+            let to = prepared.to.ok_or_else(|| {
+                BaselineError::Transaction("native transfer requires a recipient".into())
+            })?;
+            if !prepared.validity.is_empty() || prepared.cohort.is_validity() {
+                return Err(BaselineError::Config(
+                    "native EIP-8430 workloads do not support validity submission".into(),
+                ));
+            }
+            let tx = TxBase {
+                chain_id,
+                nonce_sequence: nonce,
+                max_fee_per_gas: fees.max_fee,
+                max_priority_fee_per_gas: fees.priority_fee,
+                gas_limit: prepared.gas_limit,
+                calls: vec![if prepared.data.is_empty() {
+                    vec![Call { to, value: prepared.value, data: prepared.data.clone() }]
+                } else {
+                    if prepared.value != U256::ZERO {
+                        return Err(BaselineError::Config(
+                            "native token swaps require zero ETH value".into(),
+                        ));
+                    }
+                    crate::workload::UniswapV3Payload::native_calls(to, &prepared.data)?
+                }],
+                ..Default::default()
+            };
+            let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).map_err(|e| {
+                BaselineError::Transaction(format!("failed to sign native tx: {e}"))
+            })?;
+            let signed =
+                TxBaseSigned::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
+            return Ok(SignedTransaction {
+                raw: Bytes::from(signed.encoded_2718()),
+                tx_hash: *signed.hash(),
+                from: prepared.from,
+                nonce,
+                gas_limit: prepared.gas_limit,
+                priority_fee: fees.priority_fee,
+                estimated_gas: prepared.estimated_gas,
+                validity: Vec::new(),
+                validity_signature: None,
+                cohort: prepared.cohort,
+            });
         }
-
-        let typed_tx = tx
-            .build_typed_tx()
-            .map_err(|e| BaselineError::Transaction(format!("failed to build typed tx: {e:?}")))?;
+        let typed_tx = TxEip1559 {
+            chain_id,
+            nonce,
+            gas_limit: prepared.gas_limit,
+            max_fee_per_gas: fees.max_fee,
+            max_priority_fee_per_gas: fees.priority_fee,
+            to: prepared.to.into(),
+            value: prepared.value,
+            access_list: Default::default(),
+            input: prepared.data.clone(),
+        };
         let sig_hash = typed_tx.signature_hash();
         let signature = signer
             .sign_hash_sync(&sig_hash)
@@ -834,48 +706,12 @@ impl SubmissionPipeline {
             from: prepared.from,
             nonce,
             gas_limit: prepared.gas_limit,
+            priority_fee: fees.priority_fee,
             estimated_gas: prepared.estimated_gas,
             validity: prepared.validity.clone(),
             validity_signature: None,
             cohort: prepared.cohort,
         })
-    }
-
-    async fn signer_worker(
-        worker_id: usize,
-        ctx: SignerContext,
-        queue: Arc<PipelineQueue<PreparedBatch>>,
-        shutdown: CancellationToken,
-    ) {
-        loop {
-            let batch = {
-                let mut receiver = queue.receiver.lock().await;
-                tokio::select! {
-                    batch = receiver.recv() => batch,
-                    () = shutdown.cancelled() => None,
-                }
-            };
-
-            let Some(batch) = batch else {
-                break;
-            };
-
-            let batch_id = batch.id;
-            let signed_batch = Self::sign_batch(&ctx, batch).await;
-            queue.pending_batches.fetch_sub(1, Ordering::SeqCst);
-
-            let Some(signed_batch) = signed_batch else {
-                continue;
-            };
-
-            let signed_len = signed_batch.len();
-            ctx.signed_queue.pending_batches.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = ctx.signed_batch_tx.send(signed_batch).await {
-                ctx.signed_queue.pending_batches.fetch_sub(1, Ordering::SeqCst);
-                warn!(worker_id, batch_id, signed_len, "signed queue closed");
-                Self::fail_signed_batch(&ctx.submit_event_tx, e.0.txs, "signed queue closed").await;
-            }
-        }
     }
 
     async fn sender_worker(
@@ -884,15 +720,12 @@ impl SubmissionPipeline {
         shutdown: CancellationToken,
     ) {
         loop {
-            let batch = {
-                let mut receiver = queue.receiver.lock().await;
-                tokio::select! {
-                    batch = receiver.recv() => batch,
-                    () = shutdown.cancelled() => None,
-                }
+            let batch = tokio::select! {
+                batch = queue.receiver.recv() => batch,
+                () = shutdown.cancelled() => break,
             };
 
-            let Some(batch) = batch else {
+            let Ok(batch) = batch else {
                 break;
             };
 
@@ -904,24 +737,6 @@ impl SubmissionPipeline {
                 .send(SubmitEvent::BatchCompleted { id: batch_id, completed_at: Instant::now() })
                 .await;
         }
-    }
-
-    async fn sign_batch(ctx: &SignerContext, batch: PreparedBatch) -> Option<SignedBatch> {
-        let mut signed_txs = Vec::with_capacity(batch.txs.len());
-        for prepared in batch.txs {
-            if let Some(tx) = Self::sign_prepared(ctx, &prepared, batch.base_fee).await {
-                signed_txs.push(tx);
-            } else {
-                Self::release_prepared(&ctx.submit_event_tx, &prepared).await;
-            }
-        }
-
-        (!signed_txs.is_empty()).then_some(SignedBatch {
-            id: batch.id,
-            attempt: 0,
-            measured: true,
-            txs: signed_txs,
-        })
     }
 
     async fn send_batch(
@@ -942,6 +757,8 @@ impl SubmissionPipeline {
                 .map(|signed| SentTransaction {
                     tx_hash: signed.tx_hash,
                     from: signed.from,
+                    gas_limit: signed.gas_limit,
+                    priority_fee: signed.priority_fee,
                     estimated_gas: signed.estimated_gas,
                     measured,
                     cohort: signed.cohort,
@@ -980,15 +797,16 @@ impl SubmissionPipeline {
                     return submitted;
                 }
             }
-            let submit_items: Vec<SubmitItem> = batch
+            let submit_items: Vec<SubmitItem<'_>> = batch
                 .txs
                 .iter()
                 .map(|signed| SubmitItem {
-                    raw: signed.raw.clone(),
-                    validity: signed.validity.clone(),
+                    raw: &signed.raw,
+                    validity: &signed.validity,
                     validity_signature: signed.validity_signature,
                 })
                 .collect();
+            let attempt_started_at = SystemTime::now();
             let batch_results = match ctx.submission_batch_rpcs[rpc_index]
                 .send_raw_transactions(&submit_items, ctx.submit_request_limiter.as_deref())
                 .await
@@ -1052,6 +870,15 @@ impl SubmissionPipeline {
             let mut retry_rejected_error = None;
             let mut retry_rate_limited_error = None;
             let mut terminal_rejection_error = None;
+
+            let accepted: Vec<TxHash> = batch
+                .txs
+                .iter()
+                .zip(&batch_results)
+                .filter(|(_, result)| matches!(result, BatchSendResult::Success(_)))
+                .map(|(signed, _)| signed.tx_hash)
+                .collect();
+            ctx.results_tracker.accepted_transactions(&accepted, attempt_started_at);
 
             for (signed, result) in batch.txs.into_iter().zip(batch_results) {
                 match result {
@@ -1209,6 +1036,8 @@ impl SubmissionPipeline {
             ctx.results_tracker.sent_transactions(vec![SentTransaction {
                 tx_hash,
                 from: signed.from,
+                gas_limit: signed.gas_limit,
+                priority_fee: signed.priority_fee,
                 estimated_gas: signed.estimated_gas,
                 measured,
                 cohort: signed.cohort,
@@ -1246,19 +1075,6 @@ impl SubmissionPipeline {
         }
     }
 
-    async fn release_prepared(
-        submit_event_tx: &mpsc::Sender<SubmitEvent>,
-        prepared: &PreparedTransaction,
-    ) {
-        let _ = submit_event_tx
-            .send(SubmitEvent::Released {
-                from: prepared.from,
-                estimated_gas: prepared.estimated_gas,
-                accepted: false,
-            })
-            .await;
-    }
-
     async fn release_signed(
         submit_event_tx: &mpsc::Sender<SubmitEvent>,
         signed: &SignedTransaction,
@@ -1271,64 +1087,6 @@ impl SubmissionPipeline {
                 accepted,
             })
             .await;
-    }
-
-    async fn sign_prepared(
-        ctx: &SignerContext,
-        prepared: &PreparedTransaction,
-        base_fee: u128,
-    ) -> Option<SignedTransaction> {
-        let fees = GasPricer::new(ctx.max_gas_price).fees_for_cohort(
-            base_fee,
-            prepared.cohort,
-            ctx.validity_priority_fee_divisor,
-            ctx.validity_priority_lead_multiplier,
-        );
-
-        let Some(signer) = ctx.signers.get(&prepared.from) else {
-            warn!(from = %prepared.from, "no signer for sender");
-            let _ = ctx.submit_event_tx.send(SubmitEvent::Failed("no signer".into())).await;
-            return None;
-        };
-
-        let Some(nonce_manager) = ctx.nonce_managers.get(&prepared.from) else {
-            warn!(from = %prepared.from, "no nonce manager for sender");
-            let _ = ctx.submit_event_tx.send(SubmitEvent::Failed("no nonce manager".into())).await;
-            return None;
-        };
-
-        let nonce_guard = match nonce_manager.next_nonce().await {
-            Ok(guard) => guard,
-            Err(e) => {
-                warn!(from = %prepared.from, error = %e, "failed to acquire nonce");
-                let _ = ctx
-                    .submit_event_tx
-                    .send(SubmitEvent::Failed("nonce acquisition failed".into()))
-                    .await;
-                return None;
-            }
-        };
-        let nonce = nonce_guard.nonce();
-
-        let signed = match Self::sign_at_nonce(signer, prepared, ctx.chain_id, nonce, fees) {
-            Ok(signed) => signed,
-            Err(e) => {
-                warn!(from = %prepared.from, nonce, error = %e, "failed to build or sign tx");
-                nonce_guard.rollback();
-                let _ = ctx
-                    .submit_event_tx
-                    .send(SubmitEvent::Failed("tx build or sign failed".into()))
-                    .await;
-                return None;
-            }
-        };
-
-        // Drop the nonce guard immediately after signing. The guard holds
-        // the NonceManager mutex; keeping it alive until after RPC send
-        // would serialize unrelated network latency through nonce allocation.
-        drop(nonce_guard);
-
-        Some(signed)
     }
 
     fn submit_retry_delay(attempt: u32) -> Duration {
@@ -1360,23 +1118,48 @@ mod tests {
         time::Duration,
     };
 
+    use alloy_eips::Decodable2718;
     use alloy_primitives::{Address, Bytes, TxHash, U256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
+    use base_common_consensus::{BaseTxEnvelope, Call};
     use base_execution_txpool::{
         TransactionValidity, ValidityAuthorization, ValidityAuthorizationError, ValidityOperator,
         ValidityPredicate,
     };
     use httpmock::prelude::*;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
     use super::{
         BatchTxError, Fees, GasPricer, MAX_FEE_BASE_FEE_MULTIPLIER, MIN_PRIORITY_FEE,
-        PipelineQueue, PipelineStartConfig, PreparedBatch, PreparedTransaction, SignedBatch,
-        SignedTransaction, SubmissionPipeline, SubmitCohort, SubmitEvent,
+        PipelineQueue, PipelineStartConfig, PreparedTransaction, SignedBatch, SignedTransaction,
+        SubmissionPipeline, SubmitCohort, SubmitEvent,
     };
     use crate::{BatchRpcClient, ResultsTracker, config::ValiditySigningMode};
+
+    /// Pool pressure remains retryable with bounded exponential RPC backoff.
+    #[test]
+    fn pool_pressure_retains_bounded_retry_backoff() {
+        let message = "RPC error -32011: transaction pool is full".to_string();
+        assert_eq!(
+            SubmissionPipeline::classify_batch_error(message.clone()),
+            BatchTxError::RetryableRejected(message),
+            "pool pressure must retain work for retry"
+        );
+        let delays: Vec<_> =
+            (1..super::SUBMIT_MAX_ATTEMPTS).map(SubmissionPipeline::submit_retry_delay).collect();
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(100),
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(800)
+            ],
+            "all permitted retry delays must remain bounded and exponential"
+        );
+    }
 
     #[test]
     fn batch_error_classification_identifies_retryable_transport_gaps() {
@@ -1531,11 +1314,87 @@ mod tests {
         assert_eq!(over_cap, Fees { max_fee: 1_000, priority_fee: 1_000 });
     }
 
+    /// Native and Ethereum envelopes share the allocated protocol nonce stream.
+    #[test]
+    fn eip8430_signing_preserves_native_shape_and_legacy_nonces() {
+        let signer = PrivateKeySigner::random();
+        let mut prepared = PreparedTransaction {
+            native: true,
+            from: signer.address(),
+            to: Some(Address::repeat_byte(0xab)),
+            value: U256::from(1234),
+            data: Bytes::new(),
+            gas_limit: 200_000,
+            estimated_gas: 50_000,
+            validity: Vec::new(),
+            cohort: SubmitCohort::Plain,
+        };
+        let fees = Fees { max_fee: 100, priority_fee: 10 };
+        for nonce in 7..10 {
+            prepared.native = nonce != 8;
+            let signed = SubmissionPipeline::sign_at_nonce(&signer, &prepared, 8453, nonce, fees)
+                .expect("both envelope types must sign successfully");
+            let decoded = BaseTxEnvelope::decode_2718(&mut signed.raw.as_ref())
+                .expect("raw bytes must decode as a Base envelope");
+            assert_eq!(signed.nonce, nonce, "allocated protocol nonce must be preserved");
+            assert_eq!(signed.tx_hash, decoded.tx_hash(), "tracked hash must match wire hash");
+            if let BaseTxEnvelope::Base(native) = decoded {
+                assert!(prepared.native, "only native selections may produce native envelopes");
+                assert_eq!(
+                    native.recover_eoa_sender().expect("canonical EOA auth"),
+                    Some(signer.address()),
+                    "sender authentication must recover the signer"
+                );
+                let tx = native.tx();
+                assert_eq!(tx.chain_id, 8453, "native chain ID must be bound");
+                assert_eq!(
+                    tx.nonce_key,
+                    U256::ZERO,
+                    "native transfers must use protocol nonce lane"
+                );
+                assert_eq!(tx.nonce_sequence, nonce, "native sequence must use allocated nonce");
+                assert_eq!(tx.sender, None, "native transfer must use implicit EOA auth");
+                assert_eq!(tx.payer, None, "native transfer must self-pay");
+                assert_eq!(
+                    tx.calls,
+                    vec![vec![Call {
+                        to: prepared.to.unwrap(),
+                        value: prepared.value,
+                        data: Bytes::new()
+                    }]],
+                    "native envelope must contain exactly one value-transfer call"
+                );
+                assert_eq!(
+                    native.sender_auth().len(),
+                    65,
+                    "EOA signature must have no authenticator prefix"
+                );
+                assert!(native.payer_auth().is_empty(), "self-payment needs no payer auth");
+            } else {
+                assert!(
+                    matches!(decoded, BaseTxEnvelope::Eip1559(_)),
+                    "legacy transfer must remain EIP-1559"
+                );
+                assert!(
+                    !prepared.native,
+                    "native requests must never fall back to Ethereum signing"
+                );
+            }
+        }
+        prepared.native = true;
+        prepared.to = None;
+        assert!(
+            SubmissionPipeline::sign_at_nonce(&signer, &prepared, 8453, 10, fees).is_err(),
+            "native transfer must reject contract creation"
+        );
+    }
+
     #[test]
     fn sign_at_nonce_produces_deterministic_hash_for_same_inputs() {
         let signer = PrivateKeySigner::random();
         let prepared = PreparedTransaction {
             from: signer.address(),
+            native: false,
             to: Some(Address::repeat_byte(0xAB)),
             value: U256::from(1),
             data: Bytes::new(),
@@ -1566,29 +1425,7 @@ mod tests {
             .expect("submit event channel open");
 
         let sender = Address::repeat_byte(0x11);
-        let (prepared_batch_tx, prepared_batch_rx) = mpsc::channel(2);
-        let prepared_queue = Arc::new(PipelineQueue::new(prepared_batch_rx));
-        prepared_queue.pending_batches.fetch_add(1, Ordering::SeqCst);
-        prepared_batch_tx
-            .send(PreparedBatch {
-                id: 0,
-                base_fee: 1,
-                txs: vec![PreparedTransaction {
-                    from: sender,
-                    to: None,
-                    value: U256::ZERO,
-                    data: Bytes::new(),
-                    gas_limit: 21_000,
-                    estimated_gas: 21_000,
-                    validity: Vec::new(),
-                    cohort: SubmitCohort::Plain,
-                }],
-            })
-            .await
-            .expect("prepared queue open");
-        drop(prepared_batch_tx);
-
-        let (signed_batch_tx, signed_batch_rx) = mpsc::channel(2);
+        let (signed_batch_tx, signed_batch_rx) = async_channel::bounded(2);
         let signed_queue = Arc::new(PipelineQueue::new(signed_batch_rx));
         signed_queue.pending_batches.fetch_add(1, Ordering::SeqCst);
         signed_batch_tx
@@ -1602,6 +1439,7 @@ mod tests {
                     from: sender,
                     nonce: 0,
                     gas_limit: 21_000,
+                    priority_fee: 0,
                     estimated_gas: 21_000,
                     validity: Vec::new(),
                     cohort: SubmitCohort::Plain,
@@ -1613,78 +1451,31 @@ mod tests {
         drop(signed_batch_tx);
 
         let pipeline = SubmissionPipeline {
-            prepared_batch_tx: None,
             signed_batch_tx: None,
-            prepared_queue,
             signed_queue,
             shutdown: CancellationToken::new(),
-            signer_workers: Vec::new(),
             sender_workers: Vec::new(),
         };
 
-        let failures = tokio::time::timeout(
-            Duration::from_millis(100),
-            pipeline.close_and_fail_queued("submit queue abandoned"),
-        )
-        .await
-        .expect("abandoned queue summary should not block on submit events");
+        let failures = pipeline.close_and_fail_queued("submit queue abandoned");
 
         assert_eq!(failures.reason, "submit queue abandoned");
-        assert_eq!(failures.failed_count, 2);
-        assert_eq!(failures.released_by_sender.get(&sender).copied(), Some(2));
+        assert_eq!(failures.failed_count, 1);
+        assert_eq!(failures.released_by_sender.get(&sender).copied(), Some(1));
         assert_eq!(pipeline.pending_batches(), 0);
         assert!(matches!(submit_event_rx.try_recv(), Ok(SubmitEvent::Failed(_))));
         assert!(submit_event_rx.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn close_and_fail_queued_cancels_workers_before_locking_receivers() {
-        let (_prepared_tx, prepared_rx) = mpsc::channel(1);
-        let (_signed_tx, signed_rx) = mpsc::channel(1);
-        let prepared_queue = Arc::new(PipelineQueue::new(prepared_rx));
-        let signed_queue = Arc::new(PipelineQueue::new(signed_rx));
-        let shutdown = CancellationToken::new();
-        let queue = Arc::clone(&signed_queue);
-        let worker_shutdown = shutdown.clone();
-        let (locked_tx, locked_rx) = oneshot::channel();
-        let holder = tokio::spawn(async move {
-            let _receiver = queue.receiver.lock().await;
-            let _ = locked_tx.send(());
-            worker_shutdown.cancelled().await;
-        });
-        locked_rx.await.expect("receiver holder must start");
-
-        let pipeline = SubmissionPipeline {
-            prepared_batch_tx: None,
-            signed_batch_tx: None,
-            prepared_queue,
-            signed_queue,
-            shutdown,
-            signer_workers: Vec::new(),
-            sender_workers: Vec::new(),
-        };
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            pipeline.close_and_fail_queued("submit queue abandoned"),
-        )
-        .await
-        .expect("queue close must release receiver holders before acquiring their locks");
-        holder.await.expect("receiver holder must stop cleanly");
-    }
-
-    #[tokio::test]
     async fn shutdown_timeout_is_shared_across_all_workers() {
-        let (_prepared_tx, prepared_rx) = mpsc::channel(1);
-        let (_signed_tx, signed_rx) = mpsc::channel(1);
+        let (_signed_tx, signed_rx) = async_channel::bounded(1);
         let blocked_worker = || tokio::spawn(std::future::pending::<()>());
         let mut pipeline = SubmissionPipeline {
-            prepared_batch_tx: None,
             signed_batch_tx: None,
-            prepared_queue: Arc::new(PipelineQueue::new(prepared_rx)),
             signed_queue: Arc::new(PipelineQueue::new(signed_rx)),
             shutdown: CancellationToken::new(),
-            signer_workers: vec![blocked_worker(), blocked_worker()],
-            sender_workers: vec![blocked_worker(), blocked_worker()],
+            sender_workers: (0..4).map(|_| blocked_worker()).collect(),
         };
 
         tokio::time::timeout(
@@ -1705,11 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn request_limit_expands_submission_worker_pools() {
-        assert_eq!(SubmissionPipeline::signer_worker_count(1, None), 10);
-        assert_eq!(SubmissionPipeline::signer_worker_count(1, Some(32)), 32);
-        assert_eq!(SubmissionPipeline::signer_worker_count(2, Some(8)), 20);
-        assert_eq!(SubmissionPipeline::signer_worker_count(1, Some(128)), 32);
+    fn request_limit_expands_submission_worker_pool() {
         assert_eq!(SubmissionPipeline::sender_worker_count(1, None), 10);
         assert_eq!(SubmissionPipeline::sender_worker_count(1, Some(32)), 32);
         assert_eq!(SubmissionPipeline::sender_worker_count(2, Some(8)), 20);
@@ -1727,6 +1514,7 @@ mod tests {
         let from = signer.address();
         let prepared = PreparedTransaction {
             from,
+            native: false,
             to: Some(Address::repeat_byte(0xbb)),
             value: U256::ZERO,
             data: Bytes::new(),
@@ -1743,16 +1531,12 @@ mod tests {
         let (events, mut receiver) = mpsc::channel(32);
         let mut pipeline = SubmissionPipeline::start(
             Arc::new(std::collections::HashMap::from([(from, signer.clone())])),
-            Arc::new(std::collections::HashMap::new()),
             Arc::new(vec![client.clone()]),
             ResultsTracker::new(&[from]),
             events,
             PipelineStartConfig {
                 validity_signing: mode,
                 chain_id: 8453,
-                max_gas_price: 1_000_000_000,
-                validity_priority_lead_multiplier: 1,
-                validity_priority_fee_divisor: 1,
                 max_concurrent_submit_requests: Some(1),
             },
         );

@@ -27,6 +27,8 @@ pub struct NetworkConfig {
     pub enr_update: bool,
     /// The gossip address.
     pub gossip_address: libp2p::Multiaddr,
+    /// Whether gossip dials may reuse the listener port. Enabled by default for NAT traversal.
+    pub reuse_listener_port: bool,
     /// The unsafe block signer.
     pub unsafe_block_signer: Address,
     /// The keypair.
@@ -49,6 +51,8 @@ pub struct NetworkConfig {
     pub max_identify_peerstore_peers: NonZeroUsize,
     /// An optional list of bootnode ENRs to start the node with.
     pub bootnodes: BootNodes,
+    /// Trusted peer addresses, each with a `/p2p/<peer-id>` component.
+    pub trusted_peers: Vec<Multiaddr>,
     /// The [`RollupConfig`].
     pub rollup_config: RollupConfig,
     /// A signer for gossip payloads.
@@ -90,10 +94,12 @@ impl NetworkConfig {
             discovery_interval: Self::DEFAULT_DISCOVERY_INTERVAL,
             discovery_randomize: Self::DEFAULT_DISCOVERY_RANDOMIZE,
             gossip_address,
+            reuse_listener_port: true,
             unsafe_block_signer,
             enr_update: true,
             keypair: Keypair::generate_secp256k1(),
             bootnodes: Default::default(),
+            trusted_peers: Default::default(),
             bootstore: Default::default(),
             gater_config: Default::default(),
             connection_limits_config: Default::default(),

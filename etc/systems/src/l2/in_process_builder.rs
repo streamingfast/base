@@ -2,22 +2,23 @@
 //!
 //! This module provides [`InProcessBuilder`], which spawns a real builder node in the
 //! current process instead of using Docker containers. This enables faster test execution
-//! and easier debugging while maintaining the same external interface as [`BuilderContainer`].
+//! and easier debugging.
 
 use core::net::{Ipv4Addr, SocketAddr};
 use std::{any::Any, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy_primitives::hex::ToHexExt;
 use alloy_rpc_types_engine::JwtSecret;
-use base_builder_core::{BuilderConfig, test_utils::get_available_port};
-use base_builder_multiplex::MultiplexingServiceBuilder;
+use base_builder_core::{
+    BuilderConfig, NativePayloadServiceBuilder, test_utils::get_available_port,
+};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
     BasePooledTransaction, BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES,
     ValiditySignatureMode,
 };
 use base_node_core::{args::RollupArgs, node::BasePoolBuilder};
-use base_node_runner::{BaseNode, BaseNodeExtension, FromExtensionConfig, NodeHooks};
+use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
 use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};
 use eyre::{Result, WrapErr, eyre};
 use reth_db::{
@@ -36,18 +37,20 @@ use tracing::warn;
 use url::Url;
 
 use super::InProcessNodeRuntime;
-use crate::{config::BUILDER, setup::BUILDER_ENODE_ID};
+use crate::{PortPool, config::BUILDER, setup::BUILDER_ENODE_ID};
 
 /// Configuration for starting an in-process builder.
 #[derive(Debug)]
 pub struct InProcessBuilderConfig {
     /// Runtime sizing policy for the execution node.
     pub runtime: InProcessNodeRuntime,
+    /// Opt-in state sharing with the native payload builder.
+    pub engine_sharing: super::BuilderEngineSharingConfig,
     /// Pre-built chain specification.
     pub chain_spec: Arc<BaseChainSpec>,
     /// Existing caller-owned datadir. A temporary datadir is created when omitted.
     pub datadir: Option<PathBuf>,
-    /// JWT secret hex for Engine API authentication.
+    /// JWT secret for Engine API authentication.
     pub jwt_secret: JwtSecret,
     /// Optional fixed HTTP RPC port (uses random if None).
     pub http_port: Option<u16>,
@@ -57,12 +60,8 @@ pub struct InProcessBuilderConfig {
     pub auth_port: Option<u16>,
     /// Optional fixed P2P port (uses random if None).
     pub p2p_port: Option<u16>,
-    /// Optional fixed Flashblocks port (uses random if None).
-    pub flashblocks_port: Option<u16>,
     /// Optional fixed Prometheus metrics port (uses random if None).
     pub metrics_port: Option<u16>,
-    /// Whether to run both payload builders and cut over to basic at Denim.
-    pub payload_builder_cutover: bool,
     /// Staged signature policy used by both validity-bearing RPC endpoints.
     pub validity_signature_mode: ValiditySignatureMode,
     /// Additional node extensions installed after the builder's built-in RPC wiring.
@@ -70,8 +69,6 @@ pub struct InProcessBuilderConfig {
     /// Lets downstream consumers layer their own [`BaseNodeExtension`] onto the standard
     /// in-process builder wiring without forking this crate.
     pub extra_extensions: Vec<Box<dyn BaseNodeExtension>>,
-    /// Interval used by the payload builder.
-    pub block_time: Duration,
     /// Optional canonical block persistence threshold.
     pub persistence_threshold: Option<u64>,
     /// Optional number of unpersisted blocks allowed before Engine API intake is stalled.
@@ -95,22 +92,25 @@ impl InProcessBuilderConfig {
     }
 }
 
-/// An in-process builder node that replaces Docker-based `BuilderContainer`.
+/// An in-process builder node.
 ///
 /// This spawns a real builder node within the current process, binding to dynamic ports.
 /// Docker containers (like consensus nodes) can connect via `host.docker.internal`.
 pub struct InProcessBuilder {
+    /// Provider sharing the running execution node's database and canonical in-memory state.
+    pub provider: BaseProvider,
     http_api_addr: SocketAddr,
     ws_api_addr: SocketAddr,
     engine_addr: SocketAddr,
     metrics_addr: SocketAddr,
-    flashblocks_port: u16,
     p2p_port: u16,
     data_dir: PathBuf,
     _node_exit_future: NodeExitFuture,
     _node: Box<dyn Any + Sync + Send>,
     _runtime: Runtime,
     _temp_dir: Option<TempDir>,
+    // Retain claims through explicit shutdown and drop them after the runtime on plain drop.
+    _ports: PortPool,
 }
 
 impl std::fmt::Debug for InProcessBuilder {
@@ -120,7 +120,6 @@ impl std::fmt::Debug for InProcessBuilder {
             .field("ws_api_addr", &self.ws_api_addr)
             .field("engine_addr", &self.engine_addr)
             .field("metrics_addr", &self.metrics_addr)
-            .field("flashblocks_port", &self.flashblocks_port)
             .field("p2p_port", &self.p2p_port)
             .finish_non_exhaustive()
     }
@@ -138,6 +137,7 @@ impl InProcessBuilder {
         std::fs::write(&jwt_path, config.jwt_secret.as_bytes().encode_hex().as_bytes())
             .wrap_err("Failed to write JWT secret")?;
 
+        let mut ports = PortPool::default();
         let runtime = RuntimeBuilder::new(
             config
                 .runtime
@@ -148,20 +148,11 @@ impl InProcessBuilder {
 
         let chain_spec = Arc::clone(&config.chain_spec);
 
-        let flashblocks_port = config.flashblocks_port.unwrap_or_else(get_available_port);
         let metrics_addr = SocketAddr::new(
             Ipv4Addr::LOCALHOST.into(),
-            config.metrics_port.unwrap_or_else(get_available_port),
+            config.metrics_port.unwrap_or_else(|| ports.claim()),
         );
-        let builder_config = BuilderConfig {
-            block_time: config.block_time,
-            block_time_leeway: Duration::from_secs(20),
-            flashblocks_ws_addr: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), flashblocks_port),
-            flashblocks_interval: Duration::from_millis(200),
-            ..Default::default()
-        };
-
-        let flashblocks_ws_addr = builder_config.flashblocks_ws_addr;
+        let builder_config = BuilderConfig { ..Default::default() };
 
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
@@ -230,10 +221,10 @@ impl InProcessBuilder {
             .apply_to(
                 node_builder
                     .with_components(
-                        base_node.components().pool(pool_component(&rollup_args)).payload(
-                            MultiplexingServiceBuilder::new(builder_config)
-                                .with_cutover_enabled(config.payload_builder_cutover),
-                        ),
+                        base_node
+                            .components()
+                            .pool(pool_component(&rollup_args))
+                            .payload(NativePayloadServiceBuilder::new(builder_config)),
                     )
                     .with_add_ons(addons)
                     .on_component_initialized(move |_ctx| Ok(())),
@@ -257,17 +248,18 @@ impl InProcessBuilder {
         let engine_addr = node_handle.auth_server_handle().local_addr();
 
         Ok(Self {
+            provider: node_handle.provider.clone(),
             http_api_addr,
             ws_api_addr,
             engine_addr,
             metrics_addr,
-            flashblocks_port: flashblocks_ws_addr.port(),
             p2p_port,
             data_dir: data_path,
             _node_exit_future: node_exit_future,
             _node: Box::new(node_handle),
             _runtime: runtime,
             _temp_dir: temp_dir,
+            _ports: ports,
         })
     }
 
@@ -299,11 +291,6 @@ impl InProcessBuilder {
     /// Returns the WebSocket URL.
     pub fn ws_url(&self) -> Result<Url> {
         Url::parse(&format!("ws://{}", self.ws_api_addr)).wrap_err("Failed to parse WebSocket URL")
-    }
-
-    /// Returns the Flashblocks WebSocket URL.
-    pub fn flashblocks_url(&self) -> String {
-        format!("ws://127.0.0.1:{}/", self.flashblocks_port)
     }
 
     /// Returns the Prometheus metrics URL.
@@ -366,11 +353,6 @@ impl InProcessBuilder {
     /// Returns the P2P enode URL for Docker containers using testcontainers host port exposure.
     pub fn host_p2p_enode(&self) -> String {
         format!("enode://{BUILDER_ENODE_ID}@{}:{}", crate::host::host_address(), self.p2p_port)
-    }
-
-    /// Returns the Flashblocks URL for Docker containers using testcontainers host port exposure.
-    pub fn host_flashblocks_url(&self) -> String {
-        format!("ws://{}:{}/", crate::host::host_address(), self.flashblocks_port)
     }
 }
 
@@ -455,6 +437,8 @@ fn create_node_config(
         node_config.debug.startup_sync_state_idle = true;
     }
 
+    config.runtime.bound_engine_memory(&mut node_config);
+    config.engine_sharing.apply(&mut node_config)?;
     if let Some(persistence_threshold) = config.persistence_threshold {
         node_config.engine.persistence_threshold = persistence_threshold;
     }

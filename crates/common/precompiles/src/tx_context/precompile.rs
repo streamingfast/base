@@ -1,11 +1,11 @@
-//! Precompile entry point for the EIP-8130 transaction context.
+//! Precompile entry point for the Base transaction context.
 
-use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
+use alloy_evm::precompiles::PrecompilesMap;
 use base_common_genesis::BaseUpgrade;
 
 use crate::{TxContextStorage, UpgradeGatedStorageFeatures, macros::base_precompile};
 
-/// Entry point for the EIP-8130 transaction context precompile.
+/// Entry point for the Base transaction context precompile.
 ///
 /// Only installed at Cobalt or later (see `BasePrecompiles::install_with_observer`).
 /// The caller passes the active `upgrade` through the constructor, and the wrapper
@@ -16,24 +16,16 @@ use crate::{TxContextStorage, UpgradeGatedStorageFeatures, macros::base_precompi
 pub struct TxContext;
 
 impl TxContext {
-    /// Installs the `TxContext` precompile, gated to the storage features active
-    /// at `upgrade`.
+    /// Installs the `TxContext` precompile, gated to the storage features
+    /// active at `upgrade`.
     pub fn install(precompiles: &mut PrecompilesMap, upgrade: BaseUpgrade) {
-        precompiles.extend_precompiles(core::iter::once((
-            TxContextStorage::ADDRESS,
-            Self::precompile(upgrade),
-        )));
-    }
-
-    /// Creates the EVM precompile wrapper for `TxContext`, gated to the storage
-    /// features active at `upgrade`.
-    pub fn precompile(upgrade: BaseUpgrade) -> DynPrecompile {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
-        base_precompile!(
+        let precompile = base_precompile!(
             "TxContext",
             storage_features: storage_features,
             |ctx, calldata| TxContextStorage::new(ctx).dispatch(ctx, calldata),
-        )
+        );
+        precompiles.extend_precompiles(core::iter::once((TxContextStorage::ADDRESS, precompile)));
     }
 }
 

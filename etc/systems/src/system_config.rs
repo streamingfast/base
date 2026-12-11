@@ -17,6 +17,8 @@ use clap::ValueEnum;
 use eyre::{Result, WrapErr, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::BuilderEngineSharingConfig;
+
 const DEFAULT_SLOT_DURATION: u64 = 1;
 
 /// L1 implementation used by a devnet stack.
@@ -80,6 +82,16 @@ impl DevnetBlockInterval {
         match self {
             Self::TwoSeconds => 10_000_000_000,
             Self::TwoHundredMilliseconds => 1_000_000_000,
+        }
+    }
+
+    /// Keeps Reth's default 16-block persistence-backpressure window equivalent in wall-clock time.
+    /// At a 200ms cadence, 160 blocks provide the same 32 seconds of persistence headroom as 16
+    /// two-second blocks instead of stalling Engine API intake after only 3.2 seconds.
+    pub const fn snapshot_persistence_backpressure_threshold(self) -> u64 {
+        match self {
+            Self::TwoSeconds => 16,
+            Self::TwoHundredMilliseconds => 160,
         }
     }
 }
@@ -171,8 +183,8 @@ pub struct DevnetSnapshotConfig {
     pub chain: SnapshotChainConfig,
     /// Writable snapshot datadir used by the builder.
     pub builder_datadir: PathBuf,
-    /// Writable snapshot datadir used by the client.
-    pub client_datadir: PathBuf,
+    /// Writable snapshot datadir used by the follow client. Without it, only the builder runs.
+    pub client_datadir: Option<PathBuf>,
     /// Expected L2 chain ID stored in both datadirs.
     pub expected_chain_id: u64,
     /// Optional expected snapshot head. The launcher discovers it when omitted.
@@ -193,6 +205,9 @@ pub struct DevnetSnapshotConfig {
     /// modify the captured snapshot's system configuration.
     #[serde(default)]
     pub eip1559_elasticity_override: Option<u32>,
+    /// Opt-in state sharing for the snapshot's native payload builder.
+    #[serde(default)]
+    pub builder_engine: BuilderEngineSharingConfig,
 }
 
 /// Initial execution state used by a devnet stack.
@@ -234,8 +249,6 @@ pub struct SystemTestPorts {
     pub l2_builder_auth: u16,
     /// L2 Builder P2P port
     pub l2_builder_p2p: u16,
-    /// L2 Builder Flashblocks port
-    pub l2_builder_flashblocks: u16,
     /// L2 Builder Metrics port
     pub l2_builder_metrics: u16,
     /// L2 Builder CL RPC port
@@ -281,7 +294,6 @@ impl SystemTestPorts {
             l2_builder_ws: 7546,
             l2_builder_auth: 7551,
             l2_builder_p2p: 7303,
-            l2_builder_flashblocks: 7111,
             l2_builder_metrics: 7090,
             l2_builder_cl_rpc: 7549,
             l2_builder_cl_p2p: 7003,
@@ -351,7 +363,7 @@ impl DevnetConfig {
     /// Returns an L1-free Base snapshot configuration for a resolved chain input.
     pub fn snapshot(
         builder_datadir: PathBuf,
-        client_datadir: PathBuf,
+        client_datadir: Option<PathBuf>,
         chain: SnapshotChainConfig,
     ) -> Result<Self> {
         let resolved = chain.resolve()?;
@@ -370,6 +382,7 @@ impl DevnetConfig {
                 block_interval: DevnetBlockInterval::default(),
                 block_gas_limit: None,
                 eip1559_elasticity_override: None,
+                builder_engine: BuilderEngineSharingConfig::default(),
             })),
             stable: StableSystemTestConfig::standard(),
             use_stable_ports: false,
@@ -391,12 +404,7 @@ impl DevnetConfig {
             snapshot.expected_chain_id,
             self.l2_chain_id
         );
-        ensure!(
-            snapshot.builder_datadir != snapshot.client_datadir,
-            "builder and client snapshot datadirs must be distinct"
-        );
         ensure!(snapshot.builder_datadir.is_dir(), "builder snapshot datadir does not exist");
-        ensure!(snapshot.client_datadir.is_dir(), "client snapshot datadir does not exist");
         ensure!(
             snapshot.block_gas_limit != Some(0),
             "snapshot block gas limit override must be greater than zero"
@@ -406,9 +414,18 @@ impl DevnetConfig {
             "snapshot EIP-1559 elasticity override must be greater than zero"
         );
 
+        let Some(client_datadir) = &snapshot.client_datadir else {
+            return Ok(());
+        };
+        ensure!(
+            &snapshot.builder_datadir != client_datadir,
+            "builder and client snapshot datadirs must be distinct"
+        );
+        ensure!(client_datadir.is_dir(), "client snapshot datadir does not exist");
+
         let builder_datadir = std::fs::canonicalize(&snapshot.builder_datadir)
             .wrap_err("Failed to resolve builder snapshot datadir")?;
-        let client_datadir = std::fs::canonicalize(&snapshot.client_datadir)
+        let client_datadir = std::fs::canonicalize(client_datadir)
             .wrap_err("Failed to resolve client snapshot datadir")?;
         ensure!(
             builder_datadir != client_datadir,
@@ -479,7 +496,7 @@ mod tests {
         std::fs::create_dir_all(&builder).unwrap();
         std::fs::create_dir_all(&client).unwrap();
         let config =
-            DevnetConfig::snapshot(builder, client, SnapshotChainConfig::default()).unwrap();
+            DevnetConfig::snapshot(builder, Some(client), SnapshotChainConfig::default()).unwrap();
 
         assert_eq!(config.l1_chain_id, 1);
         assert_eq!(config.l2_chain_id, 8453);
@@ -491,6 +508,15 @@ mod tests {
         assert_eq!(snapshot.block_interval.snapshot_block_gas_limit(), 10_000_000_000);
         assert_eq!(snapshot.eip1559_elasticity_override, None);
         config.validate().expect("Base mainnet snapshot config should be valid");
+    }
+
+    #[test]
+    fn snapshot_client_datadir_is_optional() {
+        let builder = TempDir::new().unwrap();
+        let config =
+            DevnetConfig::snapshot(builder.path().into(), None, SnapshotChainConfig::default())
+                .unwrap();
+        config.validate().expect("builder-only snapshot config should be valid");
     }
 
     #[test]
@@ -539,7 +565,7 @@ mod tests {
         let datadir = TempDir::new().unwrap();
         let datadir = datadir.path().to_path_buf();
         let config =
-            DevnetConfig::snapshot(datadir.clone(), datadir, SnapshotChainConfig::default())
+            DevnetConfig::snapshot(datadir.clone(), Some(datadir), SnapshotChainConfig::default())
                 .unwrap();
 
         let error = config.validate().expect_err("shared snapshot datadir should be rejected");
@@ -555,7 +581,7 @@ mod tests {
         symlink(datadir.path(), &alias).unwrap();
         let config = DevnetConfig::snapshot(
             datadir.path().to_path_buf(),
-            alias,
+            Some(alias),
             SnapshotChainConfig::default(),
         )
         .unwrap();

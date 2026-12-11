@@ -21,9 +21,12 @@ RC and final releases apply the same version tag to every image. Published image
 
 `Dockerfile.devnet` builds a utility image containing genesis generation tools (`eth-genesis-state-generator`, `eth2-val-tools`, `op-deployer`) and setup scripts. This image bootstraps L1 and L2 chain configurations for local development.
 
-`Dockerfile.op-batcher` builds Go `op-batcher/v1.16.5` at commit
-[`abe047af`](https://github.com/ethereum-optimism/optimism/commit/abe047afc995e0e22abf5ea9b157e267e907d494),
-matching the Base mainnet infrastructure source pin. The `devnet` and `tx-observability`
+`Dockerfile.op-batcher` builds Go op-batcher from the `base/optimism` tag
+`op-batcher/v1.16.5-basetx.2` at commit
+[`9b04c800`](https://github.com/base/optimism/commit/9b04c8002b4b73dc33dbf5926065c83be7e4be62):
+`op-batcher/v1.16.5`, the Base mainnet infrastructure source pin, plus support for
+the Base transaction type `0x79`. It rejects span batch mode, so it only posts
+singular batches. The `devnet` and `tx-observability`
 Bake groups build it as `op-batcher:local`; it runs as the canonical batcher.
 The Rust `base batcher` (the `base batcher` subcommand of `base:local`) runs
 alongside it in shadow mode; no separate Rust batcher image is needed.
@@ -113,12 +116,9 @@ under the `batcher` job (`op-batcher:6060`, `base-batcher:6061`) and the shadow
 validator under `l2_shadow_validator`. The Anvil variant inherits all three
 services.
 
-**Validity transaction note:** the op-batcher pin embeds op-geth
-`v1.101609.2-rc.1`, whose typed block decoder does not support Base's EIP-8130
-transaction type `0x79`. A block containing one prevents the canonical op-batcher
-from advancing past that block (`transaction type not supported`). The shadow
-`base-batcher` supports `0x79`, so the shadow validator continues deriving past
-such blocks — useful for validity-transaction testing.
+**Base transaction note:** both batchers support the Base transaction type
+`0x79`, so the canonical chain and the shadow validator both derive past blocks
+containing one.
 
 `docker-compose.prover.yml` is a separate standalone stack that runs the prover
 trio (Postgres, `base-prover-service`, `base-prover-zk-host`) against
@@ -132,11 +132,14 @@ see the `just prover` recipes and
 The easiest way to interact with Docker is through the Justfile recipes:
 
 ```bash
-just devnet up     # Start fresh devnet (stops existing, clears data, rebuilds)
+just devnet up-single # Start a fresh single-sequencer devnet (stops existing, clears data, rebuilds)
+just devnet up     # Same, with a 3-node HA conductor cluster
 just devnet down   # Stop devnet and remove data
 just devnet logs   # Stream logs from all containers
 just devnet status # Check block numbers and sync status
 ```
+
+To choose between this devnet and the snapshot devnet, see [docs/guides/DEVNET.md](../../docs/guides/DEVNET.md).
 
 ### Single-Anvil L1 local Nitro proving
 
@@ -169,6 +172,10 @@ just anvil-nitro-local logs
 just anvil-nitro-local down
 ```
 
+The local Nitro host image builds for the selected Docker platform (ARM64 on
+Apple Silicon), without amd64 emulation. `just tee build-host` still explicitly
+targets amd64 for real-enclave deployments.
+
 Anvil mines one block every 12 seconds. Do not use timestamp-warp RPCs in
 this variant: Base derives Beacon slots from L1 timestamps, so arbitrary time
 jumps would break the one-slot-per-execution-block mapping used to fetch blobs.
@@ -186,23 +193,39 @@ empty value to leave Denim unscheduled.
 To exercise validity transactions on the native payload builder, the deployment must schedule Denim and configure both sides
 of the forwarding path:
 
-- builder: `--builder.payload-builder-cutover`. The builder always registers
-  `base_sendRawTransactionValidity` for direct submission.
+- builder: always registers `base_sendRawTransactionValidity` for direct
+  submission.
 - mempool/client: `--enable-tx-forwarding` and a `--builder-rpc-urls` endpoint
   targeting the builder
 
 The default devnet compose files include these flags and schedule Cobalt at
 block 22 and Denim at block 25. Builder selection and block cadence change at
 Denim. Native payload building supports balance,
-storage, and block-number predicates; `flashblock_index` predicates remain specific
-to the Flashblocks builder and are rejected after the Denim cutover.
+storage, and block-number predicates; `flashblock_index` predicates are rejected.
 
-Everest enables EIP-8130 account-abstraction transactions. Everest mode additionally
-activates Everest at block 100:
+Everest enables Base transactions and gas-limit fee billing, which bills
+every non-deposit transaction for its reserved gas (see `crates/common/evm/README.md`): receipts
+report `gasUsed` equal to the gas limit, or to `gas_limit + payer_auth_cost` for Base transactions, while
+`eth_estimateGas` keeps returning the metered need. For a sponsored Base transaction request the estimate
+is the sender's budget only: settlement adds payer authentication on top. Everest mode additionally
+activates Everest at
+block 100:
 
 ```bash
 just devnet up everest
 ```
+
+Both `just devnet up everest` and `just devnet up-single everest` build the L1
+protocol contracts and L2 predeploys from [`base/contracts` v8.5.0-rc.1
+(`b9b76d97`)](https://github.com/base/contracts/tree/b9b76d97dca3c420098f597ebc65bee4f28001b7).
+The `everest` setup image runs that release's `SystemDeploy` and `L2Genesis`
+scripts offline. Local addresses are in `.devnet/l2/configs/l1-addresses.json`;
+they are not Sepolia addresses. The execution devnet still uses the local
+upgrade-signal mock and does not run a proposer, prover, or challenger. The
+separate Anvil/Nitro recipe and other devnet modes are unchanged.
+
+Everest leaves builder resource metering off by default. To opt in, run
+`L2_BUILDER_ENABLE_RESOURCE_METERING=true just devnet up everest`.
 
 Zenith is the permanently unscheduled, genesis-only gate for future hardfork feature testing.
 Zenith mode additionally activates Everest and Zenith at block 100:

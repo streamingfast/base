@@ -6,7 +6,7 @@ use alloy_consensus::{BlockHeader, Receipt, ReceiptWithBloom, TxReceipt};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::Address;
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
-use base_common_chains::Upgrades;
+use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransaction};
 use base_common_flz::tx_estimated_size_fjord as estimate_tx_compressed_size;
 use base_common_rpc_types::{
@@ -144,8 +144,7 @@ const L1_FEE_SCALAR_DIVISOR: f64 = 1_000_000.0;
 /// Fixed-point scale of the Fjord `FastLZ` transaction size estimate.
 const FJORD_TX_SIZE_SCALE: u64 = 1_000_000;
 
-/// L1 fee and data gas for a non-deposit transaction, or deposit nonce and receipt version for a
-/// deposit transaction.
+/// L1 fee and data gas fields for a transaction receipt.
 #[derive(Debug, Clone)]
 pub struct ReceiptFieldsBuilder {
     /// Block timestamp.
@@ -159,12 +158,6 @@ pub struct ReceiptFieldsBuilder {
     /* ---------------------------------------- Bedrock ---------------------------------------- */
     /// The base fee of the L1 origin block.
     pub l1_base_fee: Option<u128>,
-    /* --------------------------------------- Regolith ---------------------------------------- */
-    /// Deposit nonce, if this is a deposit transaction.
-    pub deposit_nonce: Option<u64>,
-    /* ---------------------------------------- Canyon ----------------------------------------- */
-    /// Deposit receipt version, if this is a deposit transaction.
-    pub deposit_receipt_version: Option<u64>,
     /* ---------------------------------------- Ecotone ---------------------------------------- */
     /// The current L1 fee scalar.
     pub l1_base_fee_scalar: Option<u128>,
@@ -175,7 +168,7 @@ pub struct ReceiptFieldsBuilder {
     /* ---------------------------------------- Isthmus ---------------------------------------- */
     /// The current operator fee scalar.
     pub operator_fee_scalar: Option<u128>,
-    /// The current L1 blob base fee scalar.
+    /// The current operator fee constant.
     pub operator_fee_constant: Option<u128>,
     /* ---------------------------------------- Jovian ----------------------------------------- */
     /// The current DA footprint gas scalar.
@@ -191,8 +184,6 @@ impl ReceiptFieldsBuilder {
             l1_data_gas: None,
             l1_fee_scalar: None,
             l1_base_fee: None,
-            deposit_nonce: None,
-            deposit_receipt_version: None,
             l1_base_fee_scalar: None,
             l1_blob_base_fee: None,
             l1_blob_base_fee_scalar: None,
@@ -227,8 +218,9 @@ impl ReceiptFieldsBuilder {
                 .saturating_to(),
         );
 
-        self.l1_fee_scalar = (!chain_spec.is_ecotone_active_at_timestamp(timestamp))
-            .then_some(f64::from(l1_block_info.l1_base_fee_scalar) / L1_FEE_SCALAR_DIVISOR);
+        self.l1_fee_scalar = (!chain_spec
+            .is_feature_active_at_timestamp(BaseFeature::BlobAwareL1Fees, timestamp))
+        .then_some(f64::from(l1_block_info.l1_base_fee_scalar) / L1_FEE_SCALAR_DIVISOR);
 
         self.l1_base_fee = Some(l1_block_info.l1_base_fee.saturating_to());
         self.l1_base_fee_scalar = Some(l1_block_info.l1_base_fee_scalar.saturating_to());
@@ -255,18 +247,6 @@ impl ReceiptFieldsBuilder {
         Ok(self)
     }
 
-    /// Applies deposit transaction metadata: deposit nonce.
-    pub const fn deposit_nonce(mut self, nonce: Option<u64>) -> Self {
-        self.deposit_nonce = nonce;
-        self
-    }
-
-    /// Applies deposit transaction metadata: deposit receipt version.
-    pub const fn deposit_version(mut self, version: Option<u64>) -> Self {
-        self.deposit_receipt_version = version;
-        self
-    }
-
     /// Builds the [`TransactionReceiptFields`] object.
     pub const fn build(self) -> TransactionReceiptFields {
         let Self {
@@ -275,8 +255,6 @@ impl ReceiptFieldsBuilder {
             l1_data_gas: l1_gas_used,
             l1_fee_scalar,
             l1_base_fee: l1_gas_price,
-            deposit_nonce,
-            deposit_receipt_version,
             l1_base_fee_scalar,
             l1_blob_base_fee,
             l1_blob_base_fee_scalar,
@@ -298,8 +276,8 @@ impl ReceiptFieldsBuilder {
                 operator_fee_constant,
                 da_footprint_gas_scalar,
             },
-            deposit_nonce,
-            deposit_receipt_version,
+            deposit_nonce: None,
+            deposit_receipt_version: None,
         }
     }
 }
@@ -311,13 +289,13 @@ pub struct BaseReceiptBuilder {
     pub core_receipt: TransactionReceipt<ReceiptWithBloom<BaseReceipt<BaseLogResponse>>>,
     /// Additional Base receipt fields.
     pub receipt_fields: TransactionReceiptFields,
-    /// EIP-8130 gas payer (sender for self-pay, specified payer for sponsored). `None` for
-    /// non-EIP-8130 transactions.
+    /// Base transaction gas payer (sender for self-pay, specified payer for sponsored). `None` for
+    /// non-Base transactions.
     pub payer: Option<Address>,
-    /// EIP-8130 per-phase execution statuses. `None` for non-EIP-8130 transactions;
-    /// `Some` (possibly empty) for EIP-8130 transactions.
+    /// Base transaction per-phase execution statuses. `None` for non-Base transactions;
+    /// `Some` (possibly empty) for Base transactions.
     pub phase_statuses: Option<Vec<u8>>,
-    /// EIP-8130 opaque transaction metadata. `None` for non-EIP-8130 transactions.
+    /// Base transaction opaque transaction metadata. `None` for non-Base transactions.
     pub metadata: Option<alloy_primitives::Bytes>,
 }
 
@@ -334,36 +312,39 @@ impl BaseReceiptBuilder {
         let timestamp = input.meta.timestamp;
         let tx_signed = *input.tx.inner();
 
-        // EIP-8130 RPC-only fields, derived before `input` is consumed below. The payer is
+        // Base transaction RPC-only fields, derived before `input` is consumed below. The payer is
         // the sender for self-pay, the named payer for sponsored transactions, or the
-        // recovered signer in open payer mode; the per-phase statuses are persisted on the
-        // receipt and surfaced only at RPC.
+        // recovered signer in open payer mode; the per-phase statuses are expanded at RPC from
+        // the receipt's committed phase count.
         // Recovery of an included open-payer transaction succeeds, since
         // inclusion required it. If it somehow does not, omit the payer rather
         // than report an address that did not pay.
-        let payer = tx_signed.as_eip8130().and_then(|signed| {
+        let payer = tx_signed.as_base_tx().and_then(|signed| {
             signed
                 .resolved_payer(input.tx.signer())
                 .inspect_err(|error| {
                     tracing::error!(
                         error = %error,
-                        "open payer recovery failed while building an EIP-8130 receipt; omitting the payer"
+                        "open payer recovery failed while building a Base transaction receipt; omitting the payer"
                     );
                 })
                 .ok()
         });
         // Omit empty metadata rather than serializing it as `"0x"`. Empty
-        // `phase_statuses` is still serialized as `[]` on EIP-8130 receipts;
+        // `phase_statuses` is still serialized as `[]` on Base transaction receipts;
         // only metadata is skipped when empty.
         let metadata = tx_signed
-            .as_eip8130()
+            .as_base_tx()
             .map(|signed| signed.tx().metadata.clone())
             .filter(|metadata| !metadata.is_empty());
-        // `Some` (possibly empty) marks an EIP-8130 receipt so an empty-`calls`
+        // `Some` (possibly empty) marks a Base transaction receipt so an empty-`calls`
         // transaction still surfaces `"phaseStatuses": []`; `None` omits the field
-        // entirely for non-EIP-8130 receipts.
-        let phase_statuses = match &input.receipt {
-            BaseReceipt::Eip8130(receipt) => Some(receipt.phase_statuses.clone()),
+        // entirely for non-Base receipts.
+        // A stored count that violates the receipt invariant is rejected rather than served.
+        let phase_statuses = match (&input.receipt, tx_signed.as_base_tx()) {
+            (BaseReceipt::Base(receipt), Some(signed)) => {
+                Some(receipt.phase_statuses(signed.tx().calls.len())?)
+            }
             _ => None,
         };
 
@@ -382,21 +363,31 @@ impl BaseReceiptBuilder {
                 BaseReceipt::Eip1559(receipt) => BaseReceipt::Eip1559(map_logs(receipt)),
                 BaseReceipt::Eip7702(receipt) => BaseReceipt::Eip7702(map_logs(receipt)),
                 BaseReceipt::Deposit(receipt) => BaseReceipt::Deposit(receipt.map_inner(map_logs)),
-                BaseReceipt::Eip8130(receipt) => BaseReceipt::Eip8130(receipt.map_inner(map_logs)),
+                BaseReceipt::Base(receipt) => BaseReceipt::Base(receipt.map_inner(map_logs)),
             };
             mapped_receipt.into_with_bloom()
         });
-        // An EIP-8130 transaction has no single recipient; its calls are in
+        // A Base transaction has no single recipient; its calls are in
         // `calls`. Report `to: null`, not the zero address its `kind` carries.
-        if tx_signed.as_eip8130().is_some() {
+        if tx_signed.as_base_tx().is_some() {
             core_receipt.to = None;
+        }
+        // `build_receipt` derives a creation address from `tx.nonce()`, which is always zero
+        // for a deposit. A creating deposit deploys at the sender's nonce before execution,
+        // which the receipt stores as its deposit nonce from Regolith on.
+        // Spec: `https://specs.optimism.io/protocol/deposits.html#deposit-receipt`
+        if core_receipt.contract_address.is_some()
+            && let BaseReceipt::Deposit(receipt) = &core_receipt.inner.receipt
+            && let Some(deposit_nonce) = receipt.deposit_nonce
+        {
+            core_receipt.contract_address = Some(core_receipt.from.create(deposit_nonce));
         }
 
         // In jovian, we're using the blob gas used field to store the current da
         // footprint's value.
         // We're computing the jovian blob gas used before building the receipt since the inputs get
         // consumed by the `build_receipt` function.
-        chain_spec.is_jovian_active_at_timestamp(timestamp).then(|| {
+        chain_spec.is_feature_active_at_timestamp(BaseFeature::DaFootprint, timestamp).then(|| {
             // Estimate the size of the transaction in bytes and multiply by the DA
             // footprint gas scalar.
             // Jovian specs: `https://github.com/ethereum-optimism/specs/blob/main/specs/protocol/jovian/exec-engine.md#da-footprint-block-limit`
@@ -429,15 +420,22 @@ impl BaseReceiptBuilder {
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::{Block, BlockBody, Eip658Value, TxEip7702, transaction::TransactionMeta};
+    use alloy_consensus::{
+        Block, BlockBody, Eip658Value, Sealed, TxEip7702, transaction::TransactionMeta,
+    };
     use alloy_eips::eip2718::Decodable2718;
-    use alloy_primitives::{Address, Bytes, Signature, U256, hex};
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, hex};
     use base_common_chains::ChainConfig;
-    use base_common_consensus::{BasePrimitives, BaseTransactionSigned, BaseTypedTransaction};
+    use base_common_consensus::{
+        BasePrimitives, BaseTransactionSigned, BaseTxEnvelope, BaseTypedTransaction, Call,
+        DepositReceipt, TxBase, TxBaseCommittedPhasesError, TxBaseReceipt, TxBaseSigned, TxDeposit,
+    };
     use base_execution_chainspec::BaseChainSpec;
     use reth_primitives_traits::Recovered;
 
     use super::*;
+
+    const DA_FOOTPRINT_GAS_SCALAR: u16 = 100;
 
     /// Legacy compatibility fixture transaction at index 0 in block 124665056.
     ///
@@ -508,64 +506,9 @@ mod tests {
             .expect("should parse revm l1 info")
             .build();
 
-        let L1BlockInfo {
-            l1_gas_price,
-            l1_gas_used,
-            l1_fee,
-            l1_fee_scalar,
-            l1_base_fee_scalar,
-            l1_blob_base_fee,
-            l1_blob_base_fee_scalar,
-            operator_fee_scalar,
-            operator_fee_constant,
-            da_footprint_gas_scalar,
-        } = receipt_meta.l1_block_info;
-
         assert_eq!(
-            l1_gas_price, TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.l1_gas_price,
-            "incorrect l1 base fee (former gas price)"
-        );
-        assert_eq!(
-            l1_gas_used, TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.l1_gas_used,
-            "incorrect l1 gas used"
-        );
-        assert_eq!(
-            l1_fee, TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.l1_fee,
-            "incorrect l1 fee"
-        );
-        assert_eq!(
-            l1_fee_scalar, TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.l1_fee_scalar,
-            "incorrect l1 fee scalar"
-        );
-        assert_eq!(
-            l1_base_fee_scalar,
-            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.l1_base_fee_scalar,
-            "incorrect l1 base fee scalar"
-        );
-        assert_eq!(
-            l1_blob_base_fee,
-            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.l1_blob_base_fee,
-            "incorrect l1 blob base fee"
-        );
-        assert_eq!(
-            l1_blob_base_fee_scalar,
-            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.l1_blob_base_fee_scalar,
-            "incorrect l1 blob base fee scalar"
-        );
-        assert_eq!(
-            operator_fee_scalar,
-            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.operator_fee_scalar,
-            "incorrect operator fee scalar"
-        );
-        assert_eq!(
-            operator_fee_constant,
-            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.operator_fee_constant,
-            "incorrect operator fee constant"
-        );
-        assert_eq!(
-            da_footprint_gas_scalar,
-            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info.da_footprint_gas_scalar,
-            "incorrect da footprint gas scalar"
+            receipt_meta.l1_block_info,
+            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info
         );
     }
 
@@ -644,29 +587,18 @@ mod tests {
             .expect("should parse revm l1 info")
             .build();
 
-        let L1BlockInfo {
-            l1_gas_price,
-            l1_gas_used,
-            l1_fee,
-            l1_fee_scalar,
-            l1_base_fee_scalar,
-            l1_blob_base_fee,
-            l1_blob_base_fee_scalar,
-            operator_fee_scalar,
-            operator_fee_constant,
-            da_footprint_gas_scalar,
-        } = receipt_meta.l1_block_info;
-
-        assert_eq!(l1_gas_price, Some(14121491676), "incorrect l1 base fee (former gas price)");
-        assert_eq!(l1_gas_used, Some(1600), "incorrect l1 gas used");
-        assert_eq!(l1_fee, Some(191150293412), "incorrect l1 fee");
-        assert!(l1_fee_scalar.is_none(), "incorrect l1 fee scalar");
-        assert_eq!(l1_base_fee_scalar, Some(2269), "incorrect l1 base fee scalar");
-        assert_eq!(l1_blob_base_fee, Some(1324954204), "incorrect l1 blob base fee");
-        assert_eq!(l1_blob_base_fee_scalar, Some(1055762), "incorrect l1 blob base fee scalar");
-        assert_eq!(operator_fee_scalar, None, "incorrect operator fee scalar");
-        assert_eq!(operator_fee_constant, None, "incorrect operator fee constant");
-        assert_eq!(da_footprint_gas_scalar, None, "incorrect da footprint gas scalar");
+        assert_eq!(
+            receipt_meta.l1_block_info,
+            L1BlockInfo {
+                l1_gas_price: Some(14121491676),
+                l1_gas_used: Some(1600),
+                l1_fee: Some(191150293412),
+                l1_base_fee_scalar: Some(2269),
+                l1_blob_base_fee: Some(1324954204),
+                l1_blob_base_fee_scalar: Some(1055762),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -707,50 +639,7 @@ mod tests {
 
     #[test]
     fn blob_gas_used_included_in_receipt_post_jovian() {
-        const DA_FOOTPRINT_GAS_SCALAR: u16 = 100;
-        let tx = TxEip7702 {
-            chain_id: 1u64,
-            nonce: 0,
-            max_fee_per_gas: 0x28f000fff,
-            max_priority_fee_per_gas: 0x28f000fff,
-            gas_limit: 10,
-            to: Address::default(),
-            value: U256::from(3_u64),
-            access_list: Default::default(),
-            authorization_list: Default::default(),
-            input: Bytes::from(vec![0; 1_000_000]),
-        };
-
-        let signature = Signature::new(U256::default(), U256::default(), true);
-
-        let tx = BaseTransactionSigned::new_unhashed(BaseTypedTransaction::Eip7702(tx), signature);
-
-        let mut l1_block_info = base_common_evm::L1BlockInfo {
-            da_footprint_gas_scalar: Some(DA_FOOTPRINT_GAS_SCALAR),
-            ..Default::default()
-        };
-
-        let upgrades = BaseChainSpec::mainnet();
-
-        let receipt = BaseReceiptBuilder::new(
-            &upgrades,
-            ConvertReceiptInput::<BasePrimitives> {
-                tx: Recovered::new_unchecked(&tx, Address::default()),
-                receipt: BaseReceipt::Eip7702(Receipt {
-                    status: Eip658Value::Eip658(true),
-                    cumulative_gas_used: 100,
-                    logs: vec![],
-                }),
-                gas_used: 100,
-                next_log_index: 0,
-                meta: TransactionMeta {
-                    timestamp: ChainConfig::mainnet().jovian_timestamp,
-                    ..Default::default()
-                },
-            },
-            &mut l1_block_info,
-        )
-        .unwrap();
+        let (receipt, tx) = blob_gas_receipt(ChainConfig::mainnet().jovian_timestamp);
 
         let expected_blob_gas_used = estimate_tx_compressed_size(tx.encoded_2718().as_slice())
             .saturating_div(1_000_000)
@@ -761,7 +650,12 @@ mod tests {
 
     #[test]
     fn blob_gas_used_not_included_in_receipt_post_isthmus() {
-        const DA_FOOTPRINT_GAS_SCALAR: u16 = 100;
+        let (receipt, _) = blob_gas_receipt(ChainConfig::mainnet().isthmus_timestamp);
+        assert_eq!(receipt.core_receipt.blob_gas_used, None);
+    }
+
+    /// Builds a receipt and its transaction for fork-dependent blob gas checks.
+    fn blob_gas_receipt(timestamp: u64) -> (BaseReceiptBuilder, BaseTransactionSigned) {
         let tx = TxEip7702 {
             chain_id: 1u64,
             nonce: 0,
@@ -797,15 +691,98 @@ mod tests {
                 }),
                 gas_used: 100,
                 next_log_index: 0,
-                meta: TransactionMeta {
-                    timestamp: ChainConfig::mainnet().isthmus_timestamp,
-                    ..Default::default()
-                },
+                meta: TransactionMeta { timestamp, ..Default::default() },
             },
             &mut l1_block_info,
         )
         .unwrap();
 
-        assert_eq!(receipt.core_receipt.blob_gas_used, None);
+        (receipt, tx)
+    }
+
+    #[test]
+    fn deposit_creation_receipt_uses_deposit_nonce_for_contract_address() {
+        let from = Address::with_last_byte(0xde);
+        let deposit_nonce = 7;
+        let tx = BaseTxEnvelope::Deposit(Sealed::new(TxDeposit {
+            from,
+            to: TxKind::Create,
+            gas_limit: 100_000,
+            ..Default::default()
+        }));
+
+        let receipt = BaseReceiptBuilder::new(
+            &BaseChainSpec::mainnet(),
+            ConvertReceiptInput::<BasePrimitives> {
+                tx: Recovered::new_unchecked(&tx, from),
+                receipt: BaseReceipt::Deposit(DepositReceipt {
+                    inner: Receipt {
+                        status: Eip658Value::Eip658(true),
+                        cumulative_gas_used: 100,
+                        logs: vec![],
+                    },
+                    deposit_nonce: Some(deposit_nonce),
+                    deposit_receipt_version: Some(1),
+                }),
+                gas_used: 100,
+                next_log_index: 0,
+                meta: TransactionMeta::default(),
+            },
+            &mut base_common_evm::L1BlockInfo::default(),
+        )
+        .unwrap()
+        .build();
+
+        assert_eq!(receipt.inner.contract_address, Some(from.create(deposit_nonce)));
+    }
+
+    /// Builds the RPC receipt for a two-phase Base transaction whose stored
+    /// receipt has the given status and committed phase count.
+    fn two_phase_base_tx_receipt(
+        status: bool,
+        committed_phases: u64,
+    ) -> Result<BaseReceiptBuilder, BaseEthApiError> {
+        let call =
+            Call { to: Address::with_last_byte(0xc1), value: U256::ZERO, data: Bytes::new() };
+        let tx = BaseTxEnvelope::Base(TxBaseSigned::new(
+            TxBase { calls: vec![vec![call.clone()], vec![call]], ..Default::default() },
+            Bytes::new(),
+            Bytes::new(),
+        ));
+        BaseReceiptBuilder::new(
+            &BaseChainSpec::mainnet(),
+            ConvertReceiptInput::<BasePrimitives> {
+                tx: Recovered::new_unchecked(&tx, Address::with_last_byte(0x22)),
+                receipt: BaseReceipt::Base(TxBaseReceipt::new(
+                    Receipt {
+                        status: Eip658Value::Eip658(status),
+                        cumulative_gas_used: 100,
+                        logs: vec![],
+                    },
+                    committed_phases,
+                )),
+                gas_used: 100,
+                next_log_index: 0,
+                meta: TransactionMeta::default(),
+            },
+            &mut base_common_evm::L1BlockInfo::default(),
+        )
+    }
+
+    #[test]
+    fn base_tx_receipt_serves_phase_statuses_from_committed_count() {
+        let receipt = two_phase_base_tx_receipt(false, 1).unwrap();
+        assert_eq!(receipt.phase_statuses, Some(vec![0x01, 0x00]));
+    }
+
+    #[test]
+    fn base_tx_receipt_rejects_inconsistent_committed_count() {
+        let err = two_phase_base_tx_receipt(true, 1).unwrap_err();
+        assert!(matches!(
+            err,
+            BaseEthApiError::TxBaseCommittedPhases(TxBaseCommittedPhasesError::StatusMismatch {
+                status: true
+            })
+        ));
     }
 }

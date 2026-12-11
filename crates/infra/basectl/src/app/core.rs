@@ -15,7 +15,7 @@ use crate::{
     app::EVENT_POLL_TIMEOUT,
     config::MonitoringConfig,
     output::COLOR_BASE_BLUE,
-    tui::{AppFrame, Toast, restore_terminal, setup_terminal},
+    tui::{AppFrame, ConsensusBadge, Toast, restore_terminal, setup_terminal},
 };
 
 // ---------------------------------------------------------------------------
@@ -109,7 +109,6 @@ impl App {
 
         loop {
             self.resources.da.poll();
-            self.resources.flash.poll();
             self.resources.toasts.poll();
             self.resources.conductor.poll();
             self.resources.validators.poll();
@@ -144,6 +143,10 @@ impl App {
                     &self.resources.config,
                     self.using_public_rpc,
                     self.pending_network.is_some(),
+                    ConsensusBadge::resolve(
+                        &self.resources.config,
+                        self.resources.conductor.gateway.is_some(),
+                    ),
                     current_view.keybindings(),
                 );
                 // Network picker overlays the entire frame, above the view.
@@ -160,7 +163,10 @@ impl App {
                     break;
                 }
 
-                let action = if self.network_picker.is_some() {
+                let action = if self.resources.toasts.dismiss_sticky() {
+                    // A key that dismisses a sticky toast does nothing else.
+                    Action::None
+                } else if self.network_picker.is_some() {
                     // All keys feed the picker when it is open.
                     self.handle_network_picker_key(key);
                     Action::None
@@ -280,32 +286,25 @@ impl App {
     where
         F: FnMut(ViewId) -> Box<dyn View>,
     {
-        let outcome = match self.pending_network {
-            None => return,
-            Some(ref mut rx) => match rx.try_recv() {
-                Ok(result) => {
-                    self.pending_network = None;
-                    Some(result)
-                }
-                Err(oneshot::error::TryRecvError::Empty) => None,
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.pending_network = None;
-                    self.resources
+        let Some(rx) = self.pending_network.as_mut() else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.pending_network = None;
+                match result {
+                    Ok(cfg) => self.apply_network_switch(cfg, current_view, view_factory),
+                    Err(e) => self
+                        .resources
                         .toasts
-                        .push(Toast::warning("Network switch failed: task dropped".to_string()));
-                    None
+                        .push(Toast::warning(format!("Network switch failed: {e}"))),
                 }
-            },
-        };
-
-        match outcome {
-            Some(Ok(new_config)) => {
-                self.apply_network_switch(new_config, current_view, view_factory);
             }
-            Some(Err(e)) => {
-                self.resources.toasts.push(Toast::warning(format!("Network switch failed: {e}")));
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.pending_network = None;
+                self.resources
+                    .toasts
+                    .push(Toast::warning("Network switch failed: task dropped".to_string()));
             }
-            None => {}
         }
     }
 
@@ -349,6 +348,10 @@ impl App {
         config.rpc = rpc.clone();
         self.resources = Resources::new(config.clone());
         self.resources.configured_rpc = configured_rpc;
+        // `el_ws_rpc` belongs to the configured node; derive the WebSocket from the public RPC.
+        if using_public_rpc {
+            config.el_ws_rpc = None;
+        }
         start_background_services(&config, &mut self.resources, self.conductor_rpc.clone());
         self.view_cache.clear();
         *current_view = view_factory(self.router.current());

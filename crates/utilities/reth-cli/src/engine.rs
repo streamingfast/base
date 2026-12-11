@@ -2,11 +2,12 @@
 
 use reth_node_core::args::DefaultEngineValues;
 
-/// Reth's defaults (7 / 5 / 16) are block counts sized for 2s blocks; these keep the same
-/// time margins at Denim's 200ms block interval. The memory block buffer target stays at reth's
-/// default (5): state reads walk each in-memory block before the database, so a larger buffer
-/// slows `eth_call`.
+/// Reth's defaults are block counts sized for 2s blocks; these keep the same time margins at
+/// Denim's 200ms block interval. The memory block buffer target stays at reth's default (5) and
+/// state masking is off: state reads walk each in-memory block before the database, so a
+/// larger window slows `eth_call`.
 const PERSISTENCE_THRESHOLD: u64 = 70;
+const NUM_STATE_MASKING_BLOCKS: u64 = 0;
 const PERSISTENCE_BACKPRESSURE_THRESHOLD: u64 = 160;
 
 /// Gap, in blocks, above which the engine hands a catch-up to the pipeline instead of fetching
@@ -31,6 +32,7 @@ impl Engine {
     pub fn init_engine() {
         DefaultEngineValues::default()
             .with_persistence_threshold(PERSISTENCE_THRESHOLD)
+            .with_num_state_masking_blocks(NUM_STATE_MASKING_BLOCKS)
             .with_persistence_backpressure_threshold(PERSISTENCE_BACKPRESSURE_THRESHOLD)
             .with_backfill_run_threshold(BACKFILL_RUN_THRESHOLD)
             .try_init()
@@ -61,6 +63,7 @@ mod tests {
         let args = EngineArgs::default();
         assert_eq!(args.persistence_threshold, 70);
         assert_eq!(args.memory_block_buffer_target(), 5);
+        assert_eq!(args.num_state_masking_blocks(), 0);
         assert_eq!(args.persistence_backpressure_threshold(), 160);
         assert_eq!(args.tree_config().backfill_run_threshold(), 320);
         assert_eq!(args.tree_config().block_buffer_limit(), 640);

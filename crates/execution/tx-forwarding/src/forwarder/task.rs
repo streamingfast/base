@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::TxHash;
 use base_execution_txpool::{MAX_VALIDATED_INSERT_BATCH, is_already_imported_rejection};
@@ -10,6 +13,7 @@ use jsonrpsee::{
         ClientError,
         client::{BatchResponse, ClientT},
         params::{ArrayParams, BatchRequestBuilder},
+        traits::ToRpcParams,
     },
     http_client::HttpClient,
     types::{ErrorObject, ErrorObjectOwned},
@@ -23,51 +27,71 @@ use super::{config::ForwarderConfig, metrics::ForwarderMetrics, request::Forward
 /// Builder method that inserts a whole batch of validated transactions in one call.
 const INSERT_BATCH_METHOD: &str = "base_insertValidatedTransactions";
 
-/// Sliding window rate limiter that tracks request timestamps.
+const CALL_ENVELOPE_BYTES: usize = 64;
+
+fn encoded_len<R: ForwardRequest>(request: &R) -> usize {
+    let params = request
+        .params()
+        .ok()
+        .and_then(|params| params.to_rpc_params().ok().flatten())
+        .map_or(0, |params| params.get().len());
+    CALL_ENVELOPE_BYTES + request.method().len() + params
+}
+
+/// Token-bucket rate limiter: a bucket of `max_rps` sends, refilled at `max_rps` per second.
 ///
-/// Maintains a bounded deque of send timestamps within a 1-second window.
-/// When the window is full (at `max_rps`), reports how long until the
-/// oldest entry expires so the caller can sleep precisely.
+/// Each send waits after the previous one for a share of the interval `1 / max_rps` equal to the
+/// share of the bucket already spent: not at all when it is full, a whole interval when it is
+/// empty. So no send waits longer than one interval, and under a sustained stream of small
+/// requests sends coalesce into larger batches while the bucket drains, rather than spending it
+/// on single requests and then pacing every later send a full interval apart. A sliding window of
+/// `max_rps` sends per second instead let a run of small sends spend the whole second's budget at
+/// once and then stall the destination queue for the rest of the second, repeating every second
+/// after it.
+///
+/// Waits are slept on tokio's timer, which rounds a deadline up to the next millisecond. Once a
+/// send has spent any of the bucket, the next one waits at least until then, unless the previous
+/// RPC took longer. Against a builder that answers in under a millisecond, a busy destination
+/// therefore sends at most about 1000 batches per second, however high `max_rps` is set.
 struct RateLimiter {
-    timestamps: VecDeque<Instant>,
-    max_rps: u32,
+    /// Spacing between sends at the limit; `None` when rate limiting is disabled.
+    interval: Option<Duration>,
+    /// When the next send would be due if every send had been paced exactly.
+    next_due: Option<Instant>,
+    /// When the previous send started.
+    last_send: Option<Instant>,
 }
 
 impl RateLimiter {
     fn new(max_rps: u32) -> Self {
-        Self { timestamps: VecDeque::with_capacity(max_rps as usize), max_rps }
+        // Above 1e9 sends per second the interval would truncate to zero and remove the cap.
+        let interval =
+            (max_rps > 0).then(|| (Duration::from_secs(1) / max_rps).max(Duration::from_nanos(1)));
+        Self { interval, next_due: None, last_send: None }
     }
 
-    fn prune(&mut self, now: Instant) {
-        let window = std::time::Duration::from_secs(1);
-        while self.timestamps.front().is_some_and(|front| now.duration_since(*front) >= window) {
-            self.timestamps.pop_front();
-        }
+    /// Returns `None` if a send is allowed at `now`, or `Some(wait)` with the precise duration
+    /// until the next one is. A `max_rps` of 0 disables rate limiting entirely.
+    fn check_rate_limit(&self, now: Instant) -> Option<Duration> {
+        // A full bucket lets `max_rps - 1` sends go ahead of the paced schedule.
+        let (interval, next_due) = (self.interval?, self.next_due?);
+        let ahead = Duration::from_secs(1).saturating_sub(interval);
+        let allowed_at = next_due.checked_sub(ahead).unwrap_or(next_due);
+        // The emptier the bucket, the longer the gap after the previous send, up to one interval
+        // when it is empty. Sends then coalesce while the bucket drains, instead of running it dry
+        // with small sends and pacing every later one a full interval apart.
+        let used = next_due.saturating_duration_since(now).as_secs_f64().min(1.0);
+        let spaced = self.last_send.map(|last| last + interval.mul_f64(used));
+        let allowed_at = spaced.map_or(allowed_at, |spaced| spaced.max(allowed_at));
+        let wait = allowed_at.saturating_duration_since(now);
+        (!wait.is_zero()).then_some(wait)
     }
 
-    /// Returns `None` if a send is allowed now, or `Some(wait)` with the
-    /// precise duration until the next slot opens. A `max_rps` of 0 disables
-    /// rate limiting entirely.
-    fn check_rate_limit(&mut self) -> Option<std::time::Duration> {
-        if self.max_rps == 0 {
-            return None;
-        }
-
-        let now = Instant::now();
-        self.prune(now);
-
-        if (self.timestamps.len() as u32) < self.max_rps {
-            return None;
-        }
-
-        Some(std::time::Duration::from_secs(1).saturating_sub(
-            now.duration_since(*self.timestamps.front().expect("non-empty after prune")),
-        ))
-    }
-
-    fn record_send(&mut self) {
-        if self.max_rps > 0 {
-            self.timestamps.push_back(Instant::now());
+    /// Records a send starting at `now`.
+    fn record_send(&mut self, now: Instant) {
+        if let Some(interval) = self.interval {
+            self.last_send = Some(now);
+            self.next_due = Some(self.next_due.map_or(now, |due| due.max(now)) + interval);
         }
     }
 }
@@ -77,9 +101,8 @@ impl RateLimiter {
 ///
 /// Once one request is available, the forwarder drains all other immediately
 /// available requests into the same batch, capped at `max_batch_size`. This
-/// batches bursts without delaying an isolated request. If the sliding window
-/// rate limit (`max_rps`) is hit, requests continue buffering until the window
-/// opens.
+/// batches bursts without delaying an isolated request. While the rate limit
+/// (`max_rps`) holds the next send back, requests continue buffering for it.
 ///
 /// Requests are relayed in the order the queue yields them, and a batch
 /// preserves that order, so a producer may rely on submission order between
@@ -158,7 +181,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                 break;
             }
 
-            match self.limiter.check_rate_limit() {
+            match self.limiter.check_rate_limit(Instant::now()) {
                 None => {
                     self.flush_buffer().await;
                     continue;
@@ -236,11 +259,22 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
     }
 
     async fn flush_buffer(&mut self) {
-        let batch_size = if self.config.max_batch_size == 0 {
+        let count_limit = if self.config.max_batch_size == 0 {
             self.buffer.len()
         } else {
             self.buffer.len().min(self.config.max_batch_size)
         };
+        let max_request_size = self.config.max_request_size as usize;
+        let mut request_size = 0usize;
+        let batch_size = self.buffer[..count_limit]
+            .iter()
+            .take_while(|request| {
+                request_size = request_size.saturating_add(encoded_len(*request));
+                request_size <= max_request_size
+            })
+            .count()
+            .max(1)
+            .min(count_limit);
         let batch: Vec<R> = self.buffer.drain(..batch_size).collect();
         ForwarderMetrics::buffer_size(Arc::clone(&self.url_label)).set(self.buffer.len() as f64);
 
@@ -257,8 +291,10 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
             "flushing batch",
         );
 
+        // Spacing counts from the start of a send, so a slow builder does not add the full
+        // interval on top of its own latency.
+        self.limiter.record_send(Instant::now());
         self.send_with_retries(batch).await;
-        self.limiter.record_send();
     }
 
     async fn send_with_retries(&self, batch: Vec<R>) {
@@ -489,7 +525,9 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes};
     use base_execution_txpool::{NoExtensions, ValidatedTransaction};
-    use jsonrpsee::{RpcModule, http_client::HttpClientBuilder, server::Server};
+    use jsonrpsee::{
+        RpcModule, core::TEN_MB_SIZE_BYTES, http_client::HttpClientBuilder, server::Server,
+    };
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
 
@@ -561,6 +599,7 @@ mod tests {
         Arc::new(ForwarderConfig {
             max_rps,
             max_batch_size,
+            max_request_size: TEN_MB_SIZE_BYTES,
             max_retries: 0,
             retry_backoff: Duration::ZERO,
             request_timeout: Duration::from_secs(1),
@@ -678,23 +717,68 @@ mod tests {
         let mut limiter = RateLimiter::new(0);
 
         for _ in 0..10_000 {
-            assert!(limiter.check_rate_limit().is_none());
-            limiter.record_send();
+            assert!(limiter.check_rate_limit(Instant::now()).is_none());
+            limiter.record_send(Instant::now());
         }
 
-        assert!(limiter.timestamps.is_empty());
+        assert!(limiter.next_due.is_none());
     }
 
+    /// Sends as fast as the limiter allows from `start`, returning each send's wait.
+    fn waits_when_saturated(
+        limiter: &mut RateLimiter,
+        start: Instant,
+        sends: usize,
+    ) -> Vec<Duration> {
+        let mut now = start;
+        (0..sends)
+            .map(|_| {
+                let wait = limiter.check_rate_limit(now).unwrap_or_default();
+                now += wait;
+                limiter.record_send(now);
+                wait
+            })
+            .collect()
+    }
+
+    /// A run of small sends must not spend the whole second's budget and then hold every later
+    /// send back for the rest of the second. A sliding one-second window would hold the 201st
+    /// send back for about a second.
+    #[test]
+    fn rate_limiter_never_holds_a_send_back_longer_than_one_interval() {
+        let mut limiter = RateLimiter::new(200);
+
+        let waits = waits_when_saturated(&mut limiter, Instant::now(), 2_000);
+
+        assert!(waits.iter().all(|wait| *wait <= Duration::from_millis(5)));
+    }
+
+    /// Saturated, the limiter averages `max_rps` sends per second, on top of at most one bucket.
     #[test]
     fn rate_limiter_enforces_limit() {
-        let mut limiter = RateLimiter::new(3);
+        let mut limiter = RateLimiter::new(200);
 
-        for _ in 0..3 {
-            assert!(limiter.check_rate_limit().is_none());
-            limiter.record_send();
-        }
+        let waits = waits_when_saturated(&mut limiter, Instant::now(), 2_000);
 
-        assert!(limiter.check_rate_limit().is_some());
+        let elapsed: Duration = waits.iter().sum();
+        assert!(elapsed >= Duration::from_secs(9), "2000 sends took {elapsed:?}");
+    }
+
+    /// An isolated send goes out at once, and the gap after each send grows as the bucket drains.
+    #[test]
+    fn rate_limiter_spaces_sends_further_apart_as_the_bucket_drains() {
+        let mut limiter = RateLimiter::new(200);
+        let start = Instant::now();
+        assert_eq!(limiter.check_rate_limit(start), None);
+
+        let waits = waits_when_saturated(&mut limiter, start, 400);
+
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(waits[1] > Duration::ZERO && waits[1] < Duration::from_micros(100));
+        assert!(waits[199] > waits[1], "the first bucketful spreads out instead of going at once");
+        assert!(waits[399] > Duration::from_millis(4), "a draining bucket nears a full interval");
+        let idle = start + waits.iter().sum::<Duration>() + Duration::from_secs(1);
+        assert_eq!(limiter.check_rate_limit(idle), None, "a refilled bucket sends at once");
     }
 
     #[tokio::test]
@@ -706,7 +790,7 @@ mod tests {
         for nonce in 0..3 {
             assert!(!forwarder.handle_recv(Some(tagged(nonce))));
         }
-        forwarder.limiter.record_send();
+        forwarder.limiter.record_send(Instant::now());
 
         forwarder.run().await;
 
@@ -728,7 +812,7 @@ mod tests {
 
         forwarder.flush_buffer().await;
         assert_eq!(forwarder.buffer.len(), 3);
-        assert!(forwarder.limiter.check_rate_limit().is_some());
+        assert!(forwarder.limiter.check_rate_limit(Instant::now()).is_some());
         assert_eq!(received.lock().unwrap().len(), 2);
 
         forwarder.flush_buffer().await;
@@ -737,6 +821,30 @@ mod tests {
 
         forwarder.flush_buffer().await;
         assert!(forwarder.buffer.is_empty());
+        assert_eq!(received.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn flush_buffer_closes_batches_at_the_request_size_limit() {
+        let (url, received, _server) = rpc_server().await;
+        let (_sender, receiver) = mpsc::channel(1);
+        let config = Arc::new(ForwarderConfig {
+            max_request_size: 2 * 1024 * 1024,
+            ..(*config(0, 100)).clone()
+        });
+        let mut forwarder =
+            forwarder::<InsertValidatedTransaction<NoExtensions>>(url, receiver, config);
+        for nonce in 0..5 {
+            let mut request = transaction(nonce);
+            request.transaction.raw = Bytes::from(vec![nonce as u8; 400 * 1024]);
+            assert!(!forwarder.handle_recv(Some(request)));
+        }
+
+        forwarder.flush_buffer().await;
+        assert_eq!(forwarder.buffer.len(), 3);
+        assert_eq!(received.lock().unwrap().len(), 2);
+
+        forwarder.flush_remaining().await;
         assert_eq!(received.lock().unwrap().len(), 5);
     }
 
@@ -835,7 +943,7 @@ mod tests {
 
         let mut forwarder =
             forwarder::<InsertValidatedTransaction<NoExtensions>>(url, receiver, config(1, 2));
-        forwarder.limiter.record_send();
+        forwarder.limiter.record_send(Instant::now());
         let task = tokio::spawn(forwarder.run());
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -867,7 +975,7 @@ mod tests {
 
         let mut forwarder = forwarder(url, receiver, config(1, 0));
         // Consume the one available slot so everything buffers into a single batch.
-        forwarder.limiter.record_send();
+        forwarder.limiter.record_send(Instant::now());
         forwarder.run().await;
 
         let calls = received.lock().unwrap();

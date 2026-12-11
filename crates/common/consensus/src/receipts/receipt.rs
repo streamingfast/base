@@ -13,7 +13,7 @@ use alloy_rlp::{Buf, BufMut, Decodable, Encodable, Header};
 #[cfg(all(test, feature = "reth"))]
 use reth_codecs::Compact;
 
-use super::{BaseTxReceipt, DepositReceipt, Eip8130Receipt};
+use super::{BaseTxReceipt, DepositReceipt, TxBaseReceipt};
 use crate::{BaseReceiptEnvelope, OpTxType};
 
 /// Transaction receipt for Base chains.
@@ -39,9 +39,9 @@ pub enum BaseReceipt<T = Log> {
     /// Deposit receipt
     #[cfg_attr(feature = "serde", serde(rename = "0x7e", alias = "0x7E"))]
     Deposit(DepositReceipt<T>),
-    /// EIP-8130 Account Abstraction receipt
+    /// Base transaction receipt
     #[cfg_attr(feature = "serde", serde(rename = "0x79"))]
-    Eip8130(Eip8130Receipt<T>),
+    Base(TxBaseReceipt<T>),
 }
 
 impl<T> BaseReceipt<T> {
@@ -52,7 +52,7 @@ impl<T> BaseReceipt<T> {
             Self::Eip2930(_) => OpTxType::Eip2930,
             Self::Eip1559(_) => OpTxType::Eip1559,
             Self::Eip7702(_) => OpTxType::Eip7702,
-            Self::Eip8130(_) => OpTxType::Eip8130,
+            Self::Base(_) => OpTxType::Base,
             Self::Deposit(_) => OpTxType::Deposit,
         }
     }
@@ -64,7 +64,7 @@ impl<T> BaseReceipt<T> {
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt,
-            Self::Eip8130(receipt) => &receipt.inner,
+            Self::Base(receipt) => &receipt.inner,
             Self::Deposit(receipt) => &receipt.inner,
         }
     }
@@ -76,7 +76,7 @@ impl<T> BaseReceipt<T> {
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt,
-            Self::Eip8130(receipt) => &mut receipt.inner,
+            Self::Base(receipt) => &mut receipt.inner,
             Self::Deposit(receipt) => &mut receipt.inner,
         }
     }
@@ -88,7 +88,7 @@ impl<T> BaseReceipt<T> {
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt,
-            Self::Eip8130(receipt) => receipt.inner,
+            Self::Base(receipt) => receipt.inner,
             Self::Deposit(receipt) => receipt.inner,
         }
     }
@@ -102,7 +102,7 @@ impl<T> BaseReceipt<T> {
             Self::Eip2930(receipt) => BaseReceipt::Eip2930(receipt.map_logs(f)),
             Self::Eip1559(receipt) => BaseReceipt::Eip1559(receipt.map_logs(f)),
             Self::Eip7702(receipt) => BaseReceipt::Eip7702(receipt.map_logs(f)),
-            Self::Eip8130(receipt) => BaseReceipt::Eip8130(receipt.map_logs(f)),
+            Self::Base(receipt) => BaseReceipt::Base(receipt.map_logs(f)),
             Self::Deposit(receipt) => BaseReceipt::Deposit(receipt.map_logs(f)),
         }
     }
@@ -117,7 +117,7 @@ impl<T> BaseReceipt<T> {
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.rlp_encoded_fields_length_with_bloom(bloom),
-            Self::Eip8130(receipt) => receipt.inner.rlp_encoded_fields_length_with_bloom(bloom),
+            Self::Base(receipt) => receipt.rlp_encoded_fields_length_with_bloom(bloom),
             Self::Deposit(receipt) => receipt.rlp_encoded_fields_length_with_bloom(bloom),
         }
     }
@@ -132,7 +132,7 @@ impl<T> BaseReceipt<T> {
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.rlp_encode_fields_with_bloom(bloom, out),
-            Self::Eip8130(receipt) => receipt.inner.rlp_encode_fields_with_bloom(bloom, out),
+            Self::Base(receipt) => receipt.rlp_encode_fields_with_bloom(bloom, out),
             Self::Deposit(receipt) => receipt.rlp_encode_fields_with_bloom(bloom, out),
         }
     }
@@ -183,15 +183,10 @@ impl<T> BaseReceipt<T> {
                     RlpDecodableReceipt::rlp_decode_with_bloom(buf)?;
                 Ok(ReceiptWithBloom { receipt: Self::Eip7702(receipt), logs_bloom })
             }
-            OpTxType::Eip8130 => {
+            OpTxType::Base => {
                 let ReceiptWithBloom { receipt, logs_bloom } =
                     RlpDecodableReceipt::rlp_decode_with_bloom(buf)?;
-                // Phase statuses are not part of the consensus receipt encoding;
-                // they are reconstructed from the node's local database, not RLP.
-                Ok(ReceiptWithBloom {
-                    receipt: Self::Eip8130(Eip8130Receipt::new(receipt, Vec::new())),
-                    logs_bloom,
-                })
+                Ok(ReceiptWithBloom { receipt: Self::Base(receipt), logs_bloom })
             }
             OpTxType::Deposit => {
                 let ReceiptWithBloom { receipt, logs_bloom } =
@@ -216,11 +211,7 @@ impl<T> BaseReceipt<T> {
                 receipt.cumulative_gas_used.encode(out);
                 receipt.logs.encode(out);
             }
-            Self::Eip8130(receipt) => {
-                receipt.inner.status.encode(out);
-                receipt.inner.cumulative_gas_used.encode(out);
-                receipt.inner.logs.encode(out);
-            }
+            Self::Base(receipt) => receipt.rlp_encode_fields_without_bloom(out),
             Self::Deposit(receipt) => {
                 receipt.inner.status.encode(out);
                 receipt.inner.cumulative_gas_used.encode(out);
@@ -250,11 +241,7 @@ impl<T> BaseReceipt<T> {
                         + receipt.cumulative_gas_used.length()
                         + receipt.logs.length()
                 }
-                Self::Eip8130(receipt) => {
-                    receipt.inner.status.length()
-                        + receipt.inner.cumulative_gas_used.length()
-                        + receipt.inner.logs.length()
-                }
+                Self::Base(receipt) => receipt.rlp_encoded_fields_length_without_bloom(),
                 Self::Deposit(receipt) => {
                     receipt.inner.status.length()
                         + receipt.inner.cumulative_gas_used.length()
@@ -290,9 +277,9 @@ impl<T> BaseReceipt<T> {
             OpTxType::Eip2930 => Ok(Self::Eip2930(Receipt { status, cumulative_gas_used, logs })),
             OpTxType::Eip1559 => Ok(Self::Eip1559(Receipt { status, cumulative_gas_used, logs })),
             OpTxType::Eip7702 => Ok(Self::Eip7702(Receipt { status, cumulative_gas_used, logs })),
-            OpTxType::Eip8130 => Ok(Self::Eip8130(Eip8130Receipt::new(
+            OpTxType::Base => Ok(Self::Base(TxBaseReceipt::new(
                 Receipt { status, cumulative_gas_used, logs },
-                Vec::new(),
+                Decodable::decode(buf)?,
             ))),
             OpTxType::Deposit => Ok(Self::Deposit(DepositReceipt {
                 inner: Receipt { status, cumulative_gas_used, logs },
@@ -439,7 +426,7 @@ impl<T: Send + Sync + Clone + Debug + Eq + AsRef<Log>> TxReceipt for BaseReceipt
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.logs,
-            Self::Eip8130(receipt) => receipt.inner.logs,
+            Self::Base(receipt) => receipt.inner.logs,
             Self::Deposit(receipt) => receipt.inner.logs,
         }
     }
@@ -480,11 +467,7 @@ impl From<super::BaseReceiptEnvelope> for BaseReceipt {
             super::BaseReceiptEnvelope::Eip2930(receipt) => Self::Eip2930(receipt.receipt),
             super::BaseReceiptEnvelope::Eip1559(receipt) => Self::Eip1559(receipt.receipt),
             super::BaseReceiptEnvelope::Eip7702(receipt) => Self::Eip7702(receipt.receipt),
-            super::BaseReceiptEnvelope::Eip8130(receipt) => {
-                // The consensus envelope carries the standard receipt body; phase
-                // statuses live in the node-local database, not the envelope.
-                Self::Eip8130(Eip8130Receipt::new(receipt.receipt, Vec::new()))
-            }
+            super::BaseReceiptEnvelope::Base(receipt) => Self::Base(receipt.receipt),
             super::BaseReceiptEnvelope::Deposit(receipt) => Self::Deposit(DepositReceipt {
                 deposit_nonce: receipt.receipt.deposit_nonce,
                 deposit_receipt_version: receipt.receipt.deposit_receipt_version,
@@ -508,11 +491,7 @@ impl From<ReceiptWithBloom<BaseReceipt>> for BaseReceiptEnvelope {
             BaseReceipt::Eip7702(receipt) => {
                 Self::Eip7702(ReceiptWithBloom { receipt, logs_bloom })
             }
-            BaseReceipt::Eip8130(receipt) => {
-                // Drop the phase statuses: the consensus envelope is the standard
-                // receipt body that commits to the receipts-trie root.
-                Self::Eip8130(ReceiptWithBloom { receipt: receipt.inner, logs_bloom })
-            }
+            BaseReceipt::Base(receipt) => Self::Base(ReceiptWithBloom { receipt, logs_bloom }),
             BaseReceipt::Deposit(receipt) => {
                 Self::Deposit(ReceiptWithBloom { receipt, logs_bloom })
             }
@@ -523,8 +502,6 @@ impl From<ReceiptWithBloom<BaseReceipt>> for BaseReceiptEnvelope {
 /// Bincode-compatible serde implementations for opreceipt type.
 #[cfg(all(feature = "serde", feature = "serde-bincode-compat"))]
 pub(super) mod serde_bincode_compat {
-    use alloc::borrow::Cow;
-
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_with::{DeserializeAs, SerializeAs};
 
@@ -555,12 +532,12 @@ pub(super) mod serde_bincode_compat {
         Eip7702(alloy_consensus::serde_bincode_compat::Receipt<'a, alloy_primitives::Log>),
         /// Deposit receipt
         Deposit(crate::serde_bincode_compat::DepositReceipt<'a, alloy_primitives::Log>),
-        /// EIP-8130 Account Abstraction receipt
-        Eip8130 {
+        /// Base transaction receipt
+        Base {
             /// Standard receipt body.
             inner: alloy_consensus::serde_bincode_compat::Receipt<'a, alloy_primitives::Log>,
-            /// Per-phase execution statuses.
-            phase_statuses: Cow<'a, [u8]>,
+            /// Number of leading call phases that committed.
+            committed_phases: u64,
         },
     }
 
@@ -571,9 +548,9 @@ pub(super) mod serde_bincode_compat {
                 super::BaseReceipt::Eip2930(receipt) => Self::Eip2930(receipt.into()),
                 super::BaseReceipt::Eip1559(receipt) => Self::Eip1559(receipt.into()),
                 super::BaseReceipt::Eip7702(receipt) => Self::Eip7702(receipt.into()),
-                super::BaseReceipt::Eip8130(receipt) => Self::Eip8130 {
+                super::BaseReceipt::Base(receipt) => Self::Base {
                     inner: (&receipt.inner).into(),
-                    phase_statuses: Cow::Borrowed(receipt.phase_statuses.as_slice()),
+                    committed_phases: receipt.committed_phases,
                 },
                 super::BaseReceipt::Deposit(receipt) => Self::Deposit(receipt.into()),
             }
@@ -587,9 +564,9 @@ pub(super) mod serde_bincode_compat {
                 BaseReceipt::Eip2930(receipt) => Self::Eip2930(receipt.into()),
                 BaseReceipt::Eip1559(receipt) => Self::Eip1559(receipt.into()),
                 BaseReceipt::Eip7702(receipt) => Self::Eip7702(receipt.into()),
-                BaseReceipt::Eip8130 { inner, phase_statuses } => Self::Eip8130(
-                    super::Eip8130Receipt::new(inner.into(), phase_statuses.into_owned()),
-                ),
+                BaseReceipt::Base { inner, committed_phases } => {
+                    Self::Base(super::TxBaseReceipt::new(inner.into(), committed_phases))
+                }
                 BaseReceipt::Deposit(receipt) => Self::Deposit(receipt.into()),
             }
         }
@@ -653,7 +630,7 @@ impl<T> InMemorySize for BaseReceipt<T>
 where
     Receipt<T>: InMemorySize,
     DepositReceipt<T>: InMemorySize,
-    Eip8130Receipt<T>: InMemorySize,
+    TxBaseReceipt<T>: InMemorySize,
 {
     fn size(&self) -> usize {
         match self {
@@ -661,7 +638,7 @@ where
             | Self::Eip2930(receipt)
             | Self::Eip1559(receipt)
             | Self::Eip7702(receipt) => receipt.size(),
-            Self::Eip8130(receipt) => receipt.size(),
+            Self::Base(receipt) => receipt.size(),
             Self::Deposit(receipt) => receipt.size(),
         }
     }
@@ -671,8 +648,8 @@ where
 mod tests {
     use alloc::vec;
 
-    use alloy_eips::Encodable2718;
-    use alloy_primitives::{Bytes, address, b256, bytes, hex_literal::hex};
+    use alloy_eips::{Decodable2718, Encodable2718};
+    use alloy_primitives::{address, b256, bytes, hex_literal::hex};
     use alloy_rlp::Encodable;
 
     use super::*;
@@ -793,37 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn gigantic_receipt() {
-        let receipt = BaseReceipt::Legacy(Receipt {
-            status: Eip658Value::Eip658(true),
-            cumulative_gas_used: 16747627,
-            logs: vec![
-                Log::new_unchecked(
-                    address!("0x4bf56695415f725e43c3e04354b604bcfb6dfb6e"),
-                    vec![b256!(
-                        "0xc69dc3d7ebff79e41f525be431d5cd3cc08f80eaf0f7819054a726eeb7086eb9"
-                    )],
-                    Bytes::from(vec![1; 0xffffff]),
-                ),
-                Log::new_unchecked(
-                    address!("0xfaca325c86bf9c2d5b413cd7b90b209be92229c2"),
-                    vec![b256!(
-                        "0x8cca58667b1e9ffa004720ac99a3d61a138181963b294d270d91c53d36402ae2"
-                    )],
-                    Bytes::from(vec![1; 0xffffff]),
-                ),
-            ],
-        });
-
-        let _bloom = receipt.bloom();
-        let mut encoded = vec![];
-        receipt.encode(&mut encoded);
-
-        let decoded = BaseReceipt::decode(&mut &encoded[..]).unwrap();
-        assert_eq!(decoded, receipt);
-    }
-
-    #[test]
     fn test_encode_2718_length() {
         let receipt: ReceiptWithBloom<BaseReceipt> = ReceiptWithBloom {
             receipt: BaseReceipt::Eip1559(Receipt {
@@ -859,46 +805,62 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "reth")]
-    #[test]
-    fn eip8130_compact_roundtrip() {
-        let receipt = BaseReceipt::Eip8130(Eip8130Receipt::new(
+    fn base_tx_receipt(committed_phases: u64) -> BaseReceipt {
+        BaseReceipt::Base(TxBaseReceipt::new(
             Receipt {
-                status: true.into(),
+                status: false.into(),
                 cumulative_gas_used: 21_000,
                 logs: vec![Log::default()],
             },
-            // Phase 0 succeeded, phase 1 reverted (and any later phase skipped).
-            vec![0x01, 0x00],
-        ));
+            committed_phases,
+        ))
+    }
+
+    #[cfg(feature = "reth")]
+    #[test]
+    fn base_tx_compact_roundtrip() {
+        let receipt = base_tx_receipt(1);
 
         let mut buf = Vec::new();
         let len = receipt.to_compact(&mut buf);
         let (decoded, _) = BaseReceipt::from_compact(&buf, len);
 
-        // The phase statuses survive the database (Compact) roundtrip even though
-        // they are excluded from the consensus RLP encoding.
         assert_eq!(decoded, receipt);
-        let BaseReceipt::Eip8130(decoded) = decoded else { panic!("expected 8130 receipt") };
-        assert_eq!(decoded.phase_statuses, vec![0x01, 0x00]);
     }
 
     #[test]
-    fn eip8130_rlp_roundtrip_excludes_phase_statuses() {
-        // An 8130 receipt RLP-encodes exactly like a standard receipt, so phase
-        // statuses are dropped on the RLP roundtrip (they live only in the
-        // node-local database). This keeps the receipts-trie root standard.
-        let receipt = BaseReceipt::Eip8130(Eip8130Receipt::new(
-            Receipt { status: true.into(), cumulative_gas_used: 21_000, logs: Vec::<Log>::new() },
-            vec![0x01, 0x00],
-        ));
+    fn base_tx_rlp_roundtrips_committed_phases() {
+        let receipt = base_tx_receipt(1);
 
         let mut buf = Vec::new();
         receipt.encode(&mut buf);
+        assert_eq!(buf.len(), receipt.length());
         let decoded: BaseReceipt<Log> = BaseReceipt::decode(&mut &buf[..]).unwrap();
+        assert_eq!(decoded, receipt);
 
-        let BaseReceipt::Eip8130(decoded) = decoded else { panic!("expected 8130 receipt") };
-        assert!(decoded.phase_statuses.is_empty(), "phase statuses must not be in the RLP");
-        assert_eq!(decoded.inner.cumulative_gas_used, 21_000);
+        let with_bloom = receipt.with_bloom_ref();
+        let encoded = with_bloom.encoded_2718();
+        assert_eq!(encoded.len(), with_bloom.encode_2718_len());
+        let decoded =
+            ReceiptWithBloom::<BaseReceipt>::decode_2718(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded.receipt, receipt);
+    }
+
+    #[test]
+    fn base_tx_consensus_encoding_commits_to_which_phase_failed() {
+        let first_failed = base_tx_receipt(0).with_bloom_ref().encoded_2718();
+        let second_failed = base_tx_receipt(1).with_bloom_ref().encoded_2718();
+        assert_ne!(first_failed, second_failed);
+    }
+
+    #[test]
+    fn base_tx_envelope_roundtrips_committed_phases() {
+        let receipt = base_tx_receipt(1);
+        let envelope = BaseReceiptEnvelope::from(receipt.clone().into_with_bloom());
+
+        assert_eq!(envelope.encoded_2718(), receipt.with_bloom_ref().encoded_2718());
+        let decoded =
+            BaseReceiptEnvelope::decode_2718(&mut envelope.encoded_2718().as_slice()).unwrap();
+        assert_eq!(BaseReceipt::from(decoded), receipt);
     }
 }

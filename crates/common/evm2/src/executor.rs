@@ -4,7 +4,7 @@ use alloy_consensus::{Eip658Value, Receipt, transaction::Recovered};
 use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{B256, Bytes};
 use base_common_consensus::{BaseReceiptEnvelope, DepositReceipt};
-use base_common_genesis::BaseUpgrade;
+use base_common_genesis::BaseFeature;
 use evm2::{
     BlockStateAccumulator, Evm, SpecId,
     evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
@@ -62,12 +62,12 @@ impl core::error::Error for PreExecutionError {}
 ///
 /// Mirrors the reference `BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas`: a
 /// transaction whose reserved gas is larger than the block's unused gas cannot be included. The
-/// reserved gas is the transaction's gas limit, plus — for an EIP-8130 transaction — the payer's
-/// worst-case authentication gas ([`IntrinsicGas::max_payer_auth_cost`]), which is metered on top
+/// reserved gas is the transaction's gas limit, plus — for a Base transaction — the payer's
+/// authentication gas ([`IntrinsicGas::payer_auth_cost_of`]), which is metered on top
 /// of the sender-signed gas limit (matching the reference `reserved_block_gas`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockGasLimitExceeded {
-    /// The transaction's reserved gas (gas limit, plus EIP-8130 payer-auth reservation).
+    /// The transaction's reserved gas (gas limit, plus Base transaction payer-auth reservation).
     pub transaction_gas_limit: u64,
     /// The block's remaining available gas (block gas limit minus cumulative gas used).
     pub block_available_gas: u64,
@@ -111,6 +111,23 @@ impl core::fmt::Display for DaFootprintAboveGasLimit {
 
 impl core::error::Error for DaFootprintAboveGasLimit {}
 
+/// Error returned for a Base transaction, whose enshrined execution path this engine does not
+/// implement yet.
+///
+/// The `0x79` receipt commits to the number of call phases that committed, which only the
+/// enshrined execution path can produce, so the transaction is rejected before execution rather
+/// than included with a receipt that disagrees with the reference executor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxBaseExecutionUnsupported;
+
+impl core::fmt::Display for TxBaseExecutionUnsupported {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Base transaction execution is not supported by this engine")
+    }
+}
+
+impl core::error::Error for TxBaseExecutionUnsupported {}
+
 /// Block-boundary context for pre-execution system calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BaseBlockExecutionCtx {
@@ -143,7 +160,7 @@ pub struct BlockExecutionResult {
 /// irregular state transitions), then [`execute_transaction`](Self::execute_transaction) per
 /// transaction (running it through the registry, building its receipt with running cumulative gas,
 /// and committing its state into a [`BlockStateAccumulator`]), then [`finish`](Self::finish). The
-/// EIP-8130 path and the Jovian DA-footprint checks are layered on in follow-up work.
+/// Base transaction path and the Jovian DA-footprint checks are layered on in follow-up work.
 #[derive(Debug)]
 pub struct BaseBlockExecutor<'a> {
     evm: Evm<'a, BaseEvmTypes>,
@@ -213,8 +230,8 @@ impl<'a> BaseBlockExecutor<'a> {
 
     /// Applies the Base transition-block irregular state changes, in the reference order: the
     /// Canyon create2-deployer force-deploy, the Denim `BaseTime` predeploy install, then the
-    /// Everest EIP-8130 system-account stub. Each is fork-gated on `chain_spec` at this block's
-    /// timestamp and commits its state into the block state. Must run after
+    /// Everest Base transaction system-account stub. Each is fork-gated on `chain_spec` at this
+    /// block's timestamp and commits its state into the block state. Must run after
     /// [`apply_pre_execution`](Self::apply_pre_execution) and before any transactions.
     pub fn apply_transition_hooks(
         &mut self,
@@ -228,7 +245,7 @@ impl<'a> BaseBlockExecutor<'a> {
             &mut self.block_state,
         )?;
         BaseTime::ensure_predeploy(chain_spec, timestamp, &mut self.evm, &mut self.block_state)?;
-        Everest::ensure_eip8130_system_accounts(
+        Everest::ensure_base_tx_system_accounts(
             chain_spec,
             timestamp,
             &mut self.evm,
@@ -255,21 +272,19 @@ impl<'a> BaseBlockExecutor<'a> {
         let signer = tx.signer();
 
         // Reject a transaction whose reserved gas exceeds the block's remaining gas, before
-        // executing it. For an EIP-8130 transaction the reservation adds the payer's worst-case
+        // executing it. For a Base transaction the reservation adds the payer's
         // authentication gas (metered on top of the sender-signed gas limit), matching the
         // reference `reserved_block_gas`. Pre-Regolith deposits are exempt (matching the reference's
         // `is_regolith || !is_deposit` guard); every other transaction is checked.
         let mut reserved_gas = tx.gas_limit();
-        if let Some(signed) = tx.as_eip8130() {
-            let payer_auth =
-                IntrinsicGas::max_payer_auth_cost(signed).map_err(HandlerError::external)?;
-            reserved_gas = reserved_gas.saturating_add(payer_auth);
+        if let Some(signed) = tx.as_base_tx() {
+            reserved_gas = reserved_gas.saturating_add(IntrinsicGas::payer_auth_cost_of(signed));
         }
         let block_gas_limit = self.evm.block().gas_limit.saturating_to::<u64>();
         let block_available_gas = block_gas_limit.saturating_sub(self.gas_used);
-        let is_regolith =
-            (self.evm.config_spec_id().upgrade() as u8) >= (BaseUpgrade::Regolith as u8);
-        if reserved_gas > block_available_gas && (is_regolith || !is_deposit) {
+        let deposit_gas_accounting =
+            self.evm.config_spec_id().is_feature_enabled(BaseFeature::DepositGasAccounting);
+        if reserved_gas > block_available_gas && (deposit_gas_accounting || !is_deposit) {
             return Err(HandlerError::external(BlockGasLimitExceeded {
                 transaction_gas_limit: reserved_gas,
                 block_available_gas,
@@ -279,8 +294,12 @@ impl<'a> BaseBlockExecutor<'a> {
         // From Jovian, meter each non-deposit transaction's DA footprint against the block's DA
         // footprint budget (the block gas limit less what earlier transactions consumed). Deposits
         // are exempt. Accumulated below into `da_footprint_used` (surfaced as `blob_gas_used`).
-        let is_jovian = (self.evm.config_spec_id().upgrade() as u8) >= (BaseUpgrade::Jovian as u8);
-        let tx_da_footprint = if is_jovian && !is_deposit {
+        let tx_da_footprint = if self
+            .evm
+            .config_spec_id()
+            .is_feature_enabled(BaseFeature::DaFootprint)
+            && !is_deposit
+        {
             let enveloped = tx.enveloped().map(|bytes| bytes.as_ref()).unwrap_or_default();
             let footprint = self.evm.block().ext.jovian_da_footprint(enveloped);
             let available = block_gas_limit.saturating_sub(self.da_footprint_used);
@@ -294,6 +313,10 @@ impl<'a> BaseBlockExecutor<'a> {
         } else {
             0
         };
+
+        if tx.as_base_tx().is_some() {
+            return Err(HandlerError::external(TxBaseExecutionUnsupported));
+        }
 
         // The deposit receipt records the depositor's nonce *before* the deposit executes (and
         // bumps it), read untracked so it does not perturb execution. Matches the reference.
@@ -329,8 +352,11 @@ impl<'a> BaseBlockExecutor<'a> {
         let receipt = Receipt { status: Eip658Value::Eip658(success), cumulative_gas_used, logs };
         let envelope = if is_deposit {
             // The deposit receipt version is set once Canyon is active.
-            let canyon = (self.evm.config_spec_id().upgrade() as u8) >= (BaseUpgrade::Canyon as u8);
-            let deposit_receipt_version = canyon.then_some(1);
+            let deposit_receipt_version = self
+                .evm
+                .config_spec_id()
+                .is_feature_enabled(BaseFeature::DepositReceiptVersion)
+                .then_some(1);
             BaseReceiptEnvelope::Deposit(
                 DepositReceipt { inner: receipt, deposit_nonce, deposit_receipt_version }
                     .with_bloom(),
@@ -341,8 +367,6 @@ impl<'a> BaseBlockExecutor<'a> {
                 1 => BaseReceiptEnvelope::Eip2930(receipt),
                 2 => BaseReceiptEnvelope::Eip1559(receipt),
                 4 => BaseReceiptEnvelope::Eip7702(receipt),
-                // 0x79 is the enshrined EIP-8130 account-abstraction transaction.
-                0x79 => BaseReceiptEnvelope::Eip8130(receipt),
                 // Legacy (type 0) uses the legacy receipt shape. These type bytes mirror the
                 // handlers registered in tx_registry(); the assert flags any registered type that
                 // gains a handler but not a receipt arm here (which would mis-type its receipt).

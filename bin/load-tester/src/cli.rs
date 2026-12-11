@@ -29,6 +29,9 @@ const RESCUE_CONCURRENCY: usize = 32;
 /// Default number of accounts to scan during rescue.
 const DEFAULT_RESCUE_SCAN_COUNT: usize = 1000;
 
+/// Wei per ETH, for printing cohort fees in ETH.
+const WEI_PER_ETH: f64 = 1e18;
+
 /// The Base load tester CLI.
 #[derive(Parser, Clone, Debug)]
 #[command(
@@ -97,25 +100,6 @@ struct LoadArgs {
     config: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LoadMode {
-    Run,
-    DrainOnly,
-    RecoverRealTokens,
-}
-
-impl LoadMode {
-    const fn from_args(args: &LoadArgs) -> Self {
-        if args.drain_only {
-            Self::DrainOnly
-        } else if args.recover_real_tokens {
-            Self::RecoverRealTokens
-        } else {
-            Self::Run
-        }
-    }
-}
-
 /// Load tester subcommands.
 #[derive(Subcommand, Clone, Debug)]
 enum Command {
@@ -125,7 +109,6 @@ enum Command {
 
 async fn run_load_test(args: LoadArgs) -> Result<()> {
     let multi_progress = LoadTestDisplay::init_tracing()?;
-    let mode = LoadMode::from_args(&args);
     let config_path = args.config;
 
     if !config_path.exists() {
@@ -153,62 +136,56 @@ async fn run_load_test(args: LoadArgs) -> Result<()> {
 
     let funding_key = TestConfig::funder_key()?;
 
-    match mode {
-        LoadMode::DrainOnly => {
-            println!("=== Drain-Only Mode ===");
-            println!(
-                "Re-deriving {} accounts from config and draining to funder...",
-                load_config.account_count
-            );
-            if skip_drain {
-                println!("Skipping drain due to --skip-drain.");
-                return Ok(());
+    if args.drain_only {
+        println!("=== Drain-Only Mode ===");
+        println!(
+            "Re-deriving {} accounts from config and draining to funder...",
+            load_config.account_count
+        );
+        if skip_drain {
+            println!("Skipping drain due to --skip-drain.");
+            return Ok(());
+        }
+        let runner = LoadRunner::new(load_config)?;
+        match runner.drain_accounts(funding_key).await {
+            Ok(drained) => println!("Drained {} ETH back to funder.", format_ether(drained)),
+            Err(e) => bail!("drain failed: {e}"),
+        }
+        return Ok(());
+    }
+    if args.recover_real_tokens {
+        let real_token_setup = test_config.parse_real_token_setup(load_config.chain_id)?;
+        let Some(real_token_setup) = real_token_setup.as_ref() else {
+            bail!("--recover-real-tokens requires real_token_setup in {}", config_path.display());
+        };
+
+        println!("=== Real-Token Recovery Mode ===");
+        println!(
+            "Re-deriving {} accounts from config and recovering real-token balances to funder...",
+            load_config.account_count
+        );
+        let runner = LoadRunner::new(load_config)?;
+        match runner.recover_real_tokens(real_token_setup).await {
+            Ok(summary) => {
+                println!(
+                    "Recovered {} pair-token raw units and unwrapped {} WETH.",
+                    summary.pair_token_swapped,
+                    format_ether(summary.weth_unwrapped)
+                );
             }
-            let runner = LoadRunner::new(load_config)?;
+            Err(e) => bail!("real-token recovery failed: {e}"),
+        }
+        if skip_drain {
+            println!("Skipping drain due to --skip-drain.");
+        } else {
             match runner.drain_accounts(funding_key).await {
-                Ok(drained) => println!("Drained {} ETH back to funder.", format_ether(drained)),
+                Ok(drained) => {
+                    println!("Drained {} ETH back to funder.", format_ether(drained))
+                }
                 Err(e) => bail!("drain failed: {e}"),
             }
-            return Ok(());
         }
-        LoadMode::RecoverRealTokens => {
-            let real_token_setup = test_config.parse_real_token_setup(load_config.chain_id)?;
-            let Some(real_token_setup) = real_token_setup.as_ref() else {
-                bail!(
-                    "--recover-real-tokens requires real_token_setup in {}",
-                    config_path.display()
-                );
-            };
-
-            println!("=== Real-Token Recovery Mode ===");
-            println!(
-                "Re-deriving {} accounts from config and recovering real-token balances to funder...",
-                load_config.account_count
-            );
-            let runner = LoadRunner::new(load_config)?;
-            match runner.recover_real_tokens(real_token_setup).await {
-                Ok(summary) => {
-                    println!(
-                        "Recovered {} pair-token raw units and unwrapped {} WETH.",
-                        summary.pair_token_swapped,
-                        format_ether(summary.weth_unwrapped)
-                    );
-                }
-                Err(e) => bail!("real-token recovery failed: {e}"),
-            }
-            if skip_drain {
-                println!("Skipping drain due to --skip-drain.");
-            } else {
-                match runner.drain_accounts(funding_key).await {
-                    Ok(drained) => {
-                        println!("Drained {} ETH back to funder.", format_ether(drained))
-                    }
-                    Err(e) => bail!("drain failed: {e}"),
-                }
-            }
-            return Ok(());
-        }
-        LoadMode::Run => {}
+        return Ok(());
     }
 
     println!("=== Base Load Test Runner ===");
@@ -226,11 +203,9 @@ async fn run_load_test(args: LoadArgs) -> Result<()> {
         query_rpc,
         load_config.chain_id
     );
-    let duration_display = if args.continuous {
-        "continuous".to_string()
-    } else {
-        load_config.duration.map_or_else(|| "continuous".to_string(), |d| format!("{d:?}"))
-    };
+    let display_duration = if args.continuous { None } else { load_config.duration };
+    let duration_display =
+        display_duration.map_or_else(|| "continuous".to_string(), |d| format!("{d:?}"));
     let target_gps_display = load_config
         .target_gps
         .map_or_else(|| "unbounded".to_string(), |gps| format!("{gps} gas/s"));
@@ -240,7 +215,6 @@ async fn run_load_test(args: LoadArgs) -> Result<()> {
     );
     println!();
 
-    let display_duration = if args.continuous { None } else { load_config.duration };
     let output = base_load_tests::LoadTestExecutor::run_prepared(
         test_config,
         load_config,
@@ -301,8 +275,8 @@ fn present_load_test_summary(summary: &MetricsSummary) {
             pacing.chain_bound_cycles
         );
         println!(
-            "Refill Sources: canonical={}  flashblock={}  safety={}",
-            pacing.canonical_cycles, pacing.flashblock_cycles, pacing.safety_cycles
+            "Refill Sources: canonical={}  safety={}",
+            pacing.canonical_cycles, pacing.safety_cycles
         );
         println!(
             "Block Fill: mean={:.1}%  load_test_estimated={:.1}%",
@@ -339,6 +313,24 @@ fn present_load_test_summary(summary: &MetricsSummary) {
             summary.throughput.success_rate()
         );
         println!("Gas: total={}  avg/tx={}", summary.gas.total_gas, summary.gas.avg_gas);
+        if !summary.by_cohort.is_empty() {
+            println!("By cohort:");
+            for cohort in &summary.by_cohort {
+                println!(
+                    "  {}: confirmed={}  reverted={}  gas_used={}  gas_limit={}  exec_fee_eth={:.6}  tip_eth={:.6}  block_latency p50={:.1?} p95={:.1?} max={:.1?}",
+                    cohort.cohort.as_str(),
+                    cohort.confirmed,
+                    cohort.reverted,
+                    cohort.total_gas,
+                    cohort.total_gas_limit,
+                    cohort.total_fee_wei as f64 / WEI_PER_ETH,
+                    cohort.total_priority_fee_wei as f64 / WEI_PER_ETH,
+                    cohort.block_latency.p50,
+                    cohort.block_latency.p95,
+                    cohort.block_latency.max,
+                );
+            }
+        }
         if pacing.undrained_transactions > 0 {
             println!(
                 "Undrained inventory: transactions={}  gas={}",

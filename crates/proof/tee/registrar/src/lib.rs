@@ -2,14 +2,14 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 mod crl;
-pub use crl::{CertCrlInfo, CrlError, check_chain_against_crls};
+pub use crl::{CertCrlInfo, CrlCheckResult, CrlError, check_chain_against_crls};
 
 mod discovery;
 pub use discovery::AwsTargetGroupDiscovery;
 
 mod driver;
 pub use driver::{
-    DEFAULT_MAX_CONCURRENCY, DiscoveryResolution, DriverConfig, INSTANCE_CACHE_TTL_CYCLES,
+    DEFAULT_MAX_CONCURRENCY, DriverConfig, INSTANCE_CACHE_TTL_CYCLES, InstanceObservation,
     RegisterableSigner, RegistrationDriver,
 };
 
@@ -31,10 +31,16 @@ pub use planner::{AttestationPlanner, CertManagerKeys, PINNED_ROOT_CERT_HASH};
 mod prover;
 pub use prover::ProverClient;
 
+mod reconciler;
+pub use reconciler::{CachedInstance, ProtectedSigners, SignerReconciler, SignerReconciliation};
+
+mod registration_tasks;
+pub use registration_tasks::{PendingRegistration, RegistrationTaskSet};
+
 mod signer_manager;
 pub use signer_manager::{
-    CacheTxAttempt, DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, PendingRegistration,
-    ProofTaskSet, SignerManager, SignerManagerConfig,
+    CacheTxAttempt, DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, SignerManager,
+    SignerManagerConfig,
 };
 
 mod service;

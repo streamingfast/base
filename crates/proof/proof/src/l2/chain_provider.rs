@@ -8,7 +8,7 @@ use alloy_primitives::{Address, B256, Bytes};
 use alloy_rlp::Decodable;
 use async_trait::async_trait;
 use base_common_consensus::{BaseBlock, BaseTxEnvelope};
-use base_common_genesis::{RollupConfig, SystemConfig};
+use base_common_genesis::{BaseFeature, RollupConfig, SystemConfig};
 use base_consensus_derive::L2ChainProvider;
 use base_proof_driver::PipelineCursor;
 use base_proof_executor::TrieDBProvider;
@@ -30,19 +30,12 @@ pub struct OracleL2ChainProvider<T: CommsClient> {
     oracle: Arc<T>,
     /// The derivation pipeline cursor
     cursor: Option<Arc<RwLock<PipelineCursor>>>,
-    /// The L2 chain ID to use for the provider's hints.
-    chain_id: Option<u64>,
 }
 
 impl<T: CommsClient> OracleL2ChainProvider<T> {
     /// Creates a new [`OracleL2ChainProvider`] with the given boot information and oracle client.
     pub const fn new(l2_head: B256, rollup_config: Arc<RollupConfig>, oracle: Arc<T>) -> Self {
-        Self { l2_head, rollup_config, oracle, cursor: None, chain_id: None }
-    }
-
-    /// Sets the L2 chain ID to use for the provider's hints.
-    pub const fn set_chain_id(&mut self, chain_id: Option<u64>) {
-        self.chain_id = chain_id;
+        Self { l2_head, rollup_config, oracle, cursor: None }
     }
 
     /// Updates the derivation pipeline cursor
@@ -73,7 +66,11 @@ impl<T: CommsClient> OracleL2ChainProvider<T> {
 
         let mut linear_fallback = false;
         while header.number > block_number {
-            if self.rollup_config.is_isthmus_active(header.timestamp) && !linear_fallback {
+            if self
+                .rollup_config
+                .is_feature_active_cascading(BaseFeature::HistoryStorage, header.timestamp)
+                && !linear_fallback
+            {
                 // If Isthmus is active, the EIP-2935 contract is used to perform leaping lookbacks
                 // through consulting the ring buffer within the contract. If this
                 // lookup fails for any reason, we fall back to linear walk back.
@@ -141,7 +138,6 @@ impl<T: CommsClient + Send + Sync> OracleL2ChainProvider<T> {
         // Fetch the transactions in the block.
         HintType::L2Transactions
             .with_data(&[header_hash.as_ref()])
-            .with_data(self.chain_id.map_or_else(Vec::new, |id| id.to_be_bytes().to_vec()))
             .send(self.oracle.as_ref())
             .await?;
         let trie_walker = OrderedListWalker::try_new_hydrated(transactions_root, self)
@@ -164,7 +160,7 @@ impl<T: CommsClient + Send + Sync> OracleL2ChainProvider<T> {
                 ommers: Vec::new(),
                 withdrawals: self
                     .rollup_config
-                    .is_canyon_active(timestamp)
+                    .is_feature_active_cascading(BaseFeature::Withdrawals, timestamp)
                     .then(|| alloy_eips::eip4895::Withdrawals::new(Vec::new())),
             },
         };
@@ -215,11 +211,7 @@ impl<T: CommsClient> TrieDBProvider for OracleL2ChainProvider<T> {
     fn bytecode_by_hash(&self, hash: B256) -> Result<Bytes, OracleProviderError> {
         // Fetch the bytecode preimage from the caching oracle.
         crate::block_on(async move {
-            HintType::L2Code
-                .with_data(&[hash.as_slice()])
-                .with_data(self.chain_id.map_or_else(Vec::new, |id| id.to_be_bytes().to_vec()))
-                .send(self.oracle.as_ref())
-                .await?;
+            HintType::L2Code.with_data(&[hash.as_slice()]).send(self.oracle.as_ref()).await?;
             self.oracle
                 .get(PreimageKey::new_keccak256(*hash))
                 .await
@@ -233,7 +225,6 @@ impl<T: CommsClient> TrieDBProvider for OracleL2ChainProvider<T> {
         crate::block_on(async move {
             HintType::L2BlockHeader
                 .with_data(&[hash.as_slice()])
-                .with_data(self.chain_id.map_or_else(Vec::new, |id| id.to_be_bytes().to_vec()))
                 .send(self.oracle.as_ref())
                 .await?;
             let header_bytes = self.oracle.get(PreimageKey::new_keccak256(*hash)).await?;
@@ -246,21 +237,10 @@ impl<T: CommsClient> TrieDBProvider for OracleL2ChainProvider<T> {
 impl<T: CommsClient> TrieHinter for OracleL2ChainProvider<T> {
     type Error = OracleProviderError;
 
-    fn hint_trie_node(&self, hash: B256) -> Result<(), Self::Error> {
-        crate::block_on(async move {
-            HintType::L2StateNode
-                .with_data(&[hash.as_slice()])
-                .with_data(self.chain_id.map_or_else(Vec::new, |id| id.to_be_bytes().to_vec()))
-                .send(self.oracle.as_ref())
-                .await
-        })
-    }
-
     fn hint_account_proof(&self, address: Address, block_number: u64) -> Result<(), Self::Error> {
         crate::block_on(async move {
             HintType::L2AccountProof
                 .with_data(&[block_number.to_be_bytes().as_ref(), address.as_slice()])
-                .with_data(self.chain_id.map_or_else(Vec::new, |id| id.to_be_bytes().to_vec()))
                 .send(self.oracle.as_ref())
                 .await
         })
@@ -279,7 +259,6 @@ impl<T: CommsClient> TrieHinter for OracleL2ChainProvider<T> {
                     address.as_slice(),
                     slot.to_be_bytes::<32>().as_ref(),
                 ])
-                .with_data(self.chain_id.map_or_else(Vec::new, |id| id.to_be_bytes().to_vec()))
                 .send(self.oracle.as_ref())
                 .await
         })
@@ -296,7 +275,6 @@ impl<T: CommsClient> TrieHinter for OracleL2ChainProvider<T> {
 
             HintType::L2PayloadWitness
                 .with_data(&[parent_hash.as_slice(), &encoded_attributes])
-                .with_data(self.chain_id.map_or_else(Vec::new, |id| id.to_be_bytes().to_vec()))
                 .send(self.oracle.as_ref())
                 .await
         })

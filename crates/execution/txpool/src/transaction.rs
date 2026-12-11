@@ -1,14 +1,17 @@
 use core::fmt::Debug;
 use std::{
     borrow::Cow,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use alloy_consensus::{
     BlobTransactionValidationError, Transaction, Typed2718, transaction::Recovered,
 };
 use alloy_eips::{
-    eip2718::{Encodable2718, WithEncoded},
+    eip2718::{Eip2718Result, Encodable2718, WithEncoded},
     eip2930::AccessList,
     eip7594::BlobTransactionSidecarVariant,
     eip7702::SignedAuthorization,
@@ -16,7 +19,7 @@ use alloy_eips::{
 use alloy_primitives::{Address, B256, Bytes, Signature, TxHash, TxKind, U256};
 use base_bundles::MeterBundleResponse;
 use base_common_consensus::{
-    BaseTransactionSigned, EIP8130_TX_TYPE_ID, Eip8130Constants, Eip8130Signed,
+    BASE_TX_TYPE_ID, BaseTransactionSigned, CoinbaseTip, TxBaseConstants, TxBaseSigned,
 };
 use c_kzg::KzgSettings;
 use reth_primitives_traits::{InMemorySize, SignedTransaction};
@@ -38,6 +41,38 @@ pub fn unix_time_millis() -> u128 {
     }
 }
 
+/// Whether a pooled transaction's declared coinbase tip is backed by its
+/// sender's balance, and so may rank it.
+///
+/// Starts backed: the protocol pool backs tips through `cost()`, so only the
+/// Base transaction sidecar ever clears it. Cloning copies the current value.
+#[derive(Debug)]
+pub struct CoinbaseTipBacking(AtomicBool);
+
+impl CoinbaseTipBacking {
+    /// Returns whether the tip is backed.
+    pub fn is_backed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Records whether the tip is backed.
+    pub fn set(&self, backed: bool) {
+        self.0.store(backed, Ordering::Relaxed);
+    }
+}
+
+impl Default for CoinbaseTipBacking {
+    fn default() -> Self {
+        Self(AtomicBool::new(true))
+    }
+}
+
+impl Clone for CoinbaseTipBacking {
+    fn clone(&self) -> Self {
+        Self(AtomicBool::new(self.is_backed()))
+    }
+}
+
 /// Pool transaction for Base.
 ///
 /// This type wraps the actual transaction and caches values that are frequently used by the pool.
@@ -50,6 +85,9 @@ pub struct BasePooledTransaction<
 > {
     #[deref]
     inner: EthPooledTransaction<Cons>,
+    /// Worst-case cost including the L1 data and operator fees reserved at validation; see
+    /// [`BasePooledTx::set_l1_operator_fee_reservation`].
+    cost: U256,
     /// The estimated size of this transaction, lazily computed.
     estimated_tx_compressed_size: OnceLock<u64>,
     /// The pooled transaction type.
@@ -66,25 +104,37 @@ pub struct BasePooledTransaction<
     /// transaction, computed once during validation and consumed by the pool's
     /// invalidation index. Empty until set; see [`crate::WatchSet`].
     watch_set: OnceLock<crate::WatchSet>,
-    /// The admission limit classification (resolved sender/payer, lock/trusted
+    /// The admission limit classification (resolved sender/payer, allowlist
     /// status, payer balance and max cost), computed once during validation and
     /// consumed by the pool's admission guard. Unset until classified; see
     /// [`crate::LimitClass`].
     limit_class: OnceLock<crate::LimitClass>,
-    /// The authorization read-set and build-time predicates captured during
-    /// EIP-8130 validation. Unset for other transaction types; see
-    /// [`crate::WatchManifest`].
+    /// The classified Base transaction sender's obligation reported by `cost()`.
+    sender_cost: OnceLock<U256>,
+    /// Whether the sender's balance currently backs the declared coinbase tip.
+    coinbase_tip_backing: CoinbaseTipBacking,
+    /// The build-time predicates captured during Base transaction validation. Unset for other
+    /// transaction types; see [`crate::WatchManifest`].
     watch_manifest: OnceLock<crate::WatchManifest>,
-    /// In-process `meter_bundle` result, attached after sim and before pool insert.
+    /// Optional `meter_bundle` result carried with the transaction.
     ///
-    /// Behind [`Arc`] so [`Clone`] (payload-building `ParkableBestPayloadTransactions`)
-    /// stays a pointer bump once later PRs populate this. `None` on
-    /// sequencer/builder inserts and on mempool txs while inline simulation is
-    /// off. The later consumer only forwards `Some`.
+    /// Behind [`Arc`] so [`Clone`] stays a pointer bump. Set from the wire `metering` field on
+    /// builder inserts; `None` for locally validated transactions.
     metering: Option<Arc<MeterBundleResponse>>,
 }
 
 impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
+    /// The most a classified Base transaction reports from `cost()`,
+    /// 2^224 - 1 wei.
+    ///
+    /// Reth sums a sender's costs with wrapping `U256` addition, so an
+    /// uncapped declared tip could wrap the cumulative cost back under the
+    /// balance. The cap exceeds any reachable balance (the total ether supply
+    /// is below 2^87 wei), so a capped cost is never backed, and summing up to
+    /// 2^32 capped costs per sender cannot wrap. Real fees stay below 2^192
+    /// (`u64` gas limit times `u128` fee cap) and are never capped.
+    pub const MAX_POOL_COST: U256 = U256::MAX.wrapping_shr(32);
+
     /// Create new instance of [Self].
     pub fn new(transaction: Recovered<Cons>, encoded_length: usize) -> Self {
         Self::new_with_received_at(transaction, encoded_length, unix_time_millis())
@@ -98,8 +148,10 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
         encoded_length: usize,
         received_at: u128,
     ) -> Self {
+        let inner = EthPooledTransaction::new(transaction, encoded_length);
         Self {
-            inner: EthPooledTransaction::new(transaction, encoded_length),
+            cost: inner.cost,
+            inner,
             estimated_tx_compressed_size: Default::default(),
             _pd: core::marker::PhantomData,
             encoded_2718: Default::default(),
@@ -108,6 +160,8 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
             validity_signature: None,
             watch_set: OnceLock::new(),
             limit_class: OnceLock::new(),
+            sender_cost: OnceLock::new(),
+            coinbase_tip_backing: CoinbaseTipBacking::default(),
             watch_manifest: OnceLock::new(),
             metering: None,
         }
@@ -180,6 +234,36 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
     pub fn encoded_2718(&self) -> &Bytes {
         self.encoded_2718.get_or_init(|| self.inner.transaction().encoded_2718().into())
     }
+
+    /// Decodes an EIP-2718 transaction whose sender is already known, keeping `encoded` as its
+    /// cached [`Self::encoded_2718`] instead of re-encoding the decoded transaction on first use.
+    ///
+    /// The bytes are kept only when decoding consumed all of them and they are as long as the
+    /// transaction's canonical encoding. Consuming every byte is not a proof on its own: as
+    /// [`base_common_consensus::decode_2718_canonical`] notes, EIP-2718 decoders may accept a
+    /// legacy transaction with a `0x00` type byte or a typed body without its type byte. Strict
+    /// RLP decoding fixes every body byte, so such envelope variants are the remaining
+    /// non-canonical forms, and each differs from the canonical length. The length check costs
+    /// no encoding.
+    ///
+    /// Other input decodes, or fails to, exactly as before. When it decodes, the cache is filled
+    /// from the decoded transaction, so the L1 fee and DA size always use the canonical encoding
+    /// that sealed blocks carry.
+    pub fn decode_2718_with_sender(encoded: Bytes, sender: Address) -> Eip2718Result<Self> {
+        let mut buf = encoded.as_ref();
+        let transaction = Cons::decode_2718(&mut buf)?;
+        let canonical = buf.is_empty() && transaction.encode_2718_len() == encoded.len();
+        let mut pooled = Self::new(Recovered::new_unchecked(transaction, sender), encoded.len());
+        if canonical {
+            debug_assert_eq!(
+                pooled.inner.transaction().encoded_2718(),
+                encoded.as_ref(),
+                "exactly decoded bytes must be the canonical EIP-2718 encoding"
+            );
+            pooled.encoded_2718 = OnceLock::from(encoded);
+        }
+        Ok(pooled)
+    }
 }
 
 impl<Cons: SignedTransaction, Pooled> DataAvailabilitySized
@@ -204,20 +288,21 @@ where
         replacement: &Self,
         price_bumps: &PriceBumpConfig,
     ) -> bool {
-        if !self.validity_conditions().is_empty() && !replacement.validity_conditions().is_empty() {
-            return replacement.max_fee_per_gas() <= self.max_fee_per_gas();
-        }
-        if self.ty() == EIP8130_TX_TYPE_ID || replacement.ty() == EIP8130_TX_TYPE_ID {
-            // EIP-8130 requires both fee fields to rise by the bump, including
+        if self.ty() == BASE_TX_TYPE_ID || replacement.ty() == BASE_TX_TYPE_ID {
+            // Base transactions require both fee fields to rise by the bump, including
             // when the replacement's priority fee is zero (which the default
-            // check exempts). The bump is keyed on the existing transaction's
-            // type, as in the default check, so a non-8130 transaction replaced
-            // by an 8130 one uses the non-8130 bump.
+            // check exempts) and when both sides carry validity predicates. The
+            // bump is keyed on the existing transaction's type, as in the
+            // default check, so a non-Base transaction replaced by a Base transaction
+            // uses the non-Base bump.
             let bump = price_bumps.price_bump(self.ty());
             let bumped = |fee: u128| fee.saturating_mul(100 + bump).div_ceil(100);
             return replacement.max_fee_per_gas() < bumped(self.max_fee_per_gas())
                 || replacement.max_priority_fee_per_gas().unwrap_or_default()
                     < bumped(self.max_priority_fee_per_gas().unwrap_or_default());
+        }
+        if !self.validity_conditions().is_empty() && !replacement.validity_conditions().is_empty() {
+            return replacement.max_fee_per_gas() <= self.max_fee_per_gas();
         }
         price_bumps.is_replacement_underpriced(self, replacement)
     }
@@ -256,8 +341,28 @@ where
         self.inner.transaction.signer_ref()
     }
 
+    /// The most a classified Base transaction can debit its sender: the
+    /// fees admission charged the payer (gas, L1 data fee and operator fee,
+    /// all prepaid before the calls run) plus the declared coinbase tip when
+    /// self-paid, and only the tip when sponsored, since the payer covers the
+    /// fees. Reth checks the
+    /// sender's cumulative cost against its balance on insert and on every
+    /// account change, so a tip the sender cannot cover parks the transaction
+    /// as queued instead of ranking it. Admission does not require the tip,
+    /// so the cost is capped at [`BasePooledTransaction::MAX_POOL_COST`].
+    ///
+    /// Computed once classified, so the value is fixed while the transaction
+    /// is pooled.
     fn cost(&self) -> &U256 {
-        &self.inner.cost
+        let Some(class) = self.limit_class.get() else {
+            return &self.cost;
+        };
+        self.sender_cost.get_or_init(|| {
+            let tip = self.coinbase_tip().unwrap_or_default();
+            let cost =
+                if class.payer == class.sender { class.max_cost.saturating_add(tip) } else { tip };
+            cost.min(Self::MAX_POOL_COST)
+        })
     }
 
     fn encoded_length(&self) -> usize {
@@ -265,7 +370,7 @@ where
     }
 
     fn requires_nonce_check(&self) -> bool {
-        self.as_eip8130().is_none_or(|signed| signed.tx().nonce_key.is_zero())
+        self.as_base_tx().is_none_or(|signed| signed.tx().nonce_key.is_zero())
     }
 }
 
@@ -279,10 +384,13 @@ impl<Cons: InMemorySize, Pooled> InMemorySize for BasePooledTransaction<Cons, Po
     fn size(&self) -> usize {
         let watch_keys_size =
             self.watch_set.get().map_or(0, |watch_set| core::mem::size_of_val(watch_set.keys()));
-        let manifest_slots_size = self
-            .watch_manifest
-            .get()
-            .map_or(0, |manifest| core::mem::size_of_val(manifest.config_slots()));
+        // The admission guard's index keeps its own copy of the watch set.
+        let invalidation_index_size =
+            self.watch_set.get().map_or(0, crate::InvalidationIndex::registration_size);
+        // Counted at its full length even before it is filled: subpools subtract
+        // a transaction's size on removal exactly as they added it, so the size
+        // must not change while the transaction is pooled.
+        let encoding_size = core::mem::size_of::<OnceLock<Bytes>>() + self.inner.encoded_length;
         let validity_predicates_size = self.validity_conditions.as_ref().map_or(0, |conditions| {
             core::mem::size_of::<crate::ValidityConditions>() + conditions.heap_size()
         });
@@ -294,9 +402,10 @@ impl<Cons: InMemorySize, Pooled> InMemorySize for BasePooledTransaction<Cons, Po
             + core::mem::size_of::<Option<Arc<crate::ValidityConditions>>>()
             + core::mem::size_of::<OnceLock<crate::WatchSet>>()
             + watch_keys_size
+            + invalidation_index_size
+            + encoding_size
             + core::mem::size_of::<OnceLock<crate::LimitClass>>()
             + core::mem::size_of::<OnceLock<crate::WatchManifest>>()
-            + manifest_slots_size
             + validity_predicates_size
             + core::mem::size_of::<Option<Arc<MeterBundleResponse>>>()
             + metering_size
@@ -416,6 +525,14 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// Returns the EIP-2718 encoded bytes of the transaction.
     fn encoded_2718(&self) -> Cow<'_, Bytes>;
 
+    /// Adds the L1 data and operator fees the payer must also cover to
+    /// [`PoolTransaction::cost`], replacing any previous reservation.
+    ///
+    /// The pool sums `cost()` over a sender's consecutive nonces to decide which are executable.
+    /// Without the reservation, it marks later transactions pending even when execution would
+    /// reject them for insufficient funds.
+    fn set_l1_operator_fee_reservation(&mut self, fee: U256);
+
     /// Returns the compiled conditions used for pool and builder enforcement.
     ///
     /// Implementations must supply their ingested metadata, or explicitly return
@@ -424,30 +541,48 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// predicates that are not enforced.
     fn validity_conditions(&self) -> &crate::ValidityConditions;
 
-    /// Returns the signed EIP-8130 payload when this transaction carries one.
+    /// Returns the signed Base transaction payload when this transaction carries one.
     ///
     /// Required for the mempool validator's structural admission checks; the
-    /// default returns `None` for implementers that never carry EIP-8130
-    /// (account abstraction) transactions.
-    fn as_eip8130(&self) -> Option<&Eip8130Signed> {
+    /// default returns `None` for implementers that never carry Base
+    /// transactions.
+    fn as_base_tx(&self) -> Option<&TxBaseSigned> {
         None
     }
 
-    /// Returns the EIP-8130 `nonce_key` when this transaction belongs to a
+    /// Returns the statically declared coinbase tip this transaction can pay.
+    fn coinbase_tip(&self) -> Option<U256> {
+        CoinbaseTip::decode(self.as_base_tx()?.tx())
+    }
+
+    /// Returns whether the sender's balance currently backs
+    /// [`Self::coinbase_tip`], so ordering may rank by it. Defaults to `true`.
+    ///
+    /// The protocol pool backs tips through `cost()`; the Base transaction sidecar
+    /// records its per-sender backing here.
+    fn coinbase_tip_backed(&self) -> bool {
+        true
+    }
+
+    /// Records whether the sender's balance backs [`Self::coinbase_tip`].
+    /// Defaults to a no-op.
+    fn set_coinbase_tip_backed(&self, _backed: bool) {}
+
+    /// Returns the Base transaction `nonce_key` when this transaction belongs to a
     /// finite non-zero nonce channel handled by the 2D nonce pool.
-    fn eip8130_nonce_channel_key(&self) -> Option<U256> {
+    fn base_tx_nonce_channel_key(&self) -> Option<U256> {
         None
     }
 
-    /// Returns the EIP-8130 replay identifier, if applicable.
-    fn eip8130_replay_id(&self) -> Option<B256> {
+    /// Returns the Base transaction replay identifier, if applicable.
+    fn base_tx_replay_id(&self) -> Option<B256> {
         None
     }
 
-    /// Returns whether this is a nonce-free EIP-8130 transaction (`nonce_key ==
-    /// NONCE_KEY_MAX`), which has a replay id instead of a nonce lane.
-    fn is_eip8130_nonce_free(&self) -> bool {
-        self.eip8130_replay_id().is_some()
+    /// Returns whether this is a nonce-free Base transaction, i.e. whether
+    /// [`Self::base_tx_replay_id`] returns `Some`, without computing the identifier.
+    fn is_base_tx_nonce_free(&self) -> bool {
+        self.base_tx_replay_id().is_some()
     }
 
     /// Returns the invalidation watch set computed during validation, if set.
@@ -474,14 +609,14 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// Defaults to a no-op.
     fn set_limit_class(&self, _limit_class: crate::LimitClass) {}
 
-    /// Returns build-time predicates captured during EIP-8130 authorization.
+    /// Returns build-time predicates captured during Base transaction admission.
     ///
     /// Defaults to `None` for transaction types that do not carry a manifest.
     fn watch_manifest(&self) -> Option<&crate::WatchManifest> {
         None
     }
 
-    /// Records build-time predicates captured during EIP-8130 authorization.
+    /// Records build-time predicates captured during Base transaction admission.
     ///
     /// Defaults to a no-op for transaction types that do not carry a manifest.
     fn set_watch_manifest(&self, _watch_manifest: crate::WatchManifest) {}
@@ -491,9 +626,9 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
         None
     }
 
-    /// Returns whether this transaction belongs in the EIP-8130 sidecar.
-    fn is_eip8130_sidecar_transaction(&self) -> bool {
-        self.eip8130_nonce_channel_key().is_some() || self.eip8130_replay_id().is_some()
+    /// Returns whether this transaction belongs in the Base transaction sidecar.
+    fn is_base_tx_sidecar_transaction(&self) -> bool {
+        self.base_tx_nonce_channel_key().is_some() || self.is_base_tx_nonce_free()
     }
 }
 
@@ -507,37 +642,41 @@ where
         Cow::Borrowed(self.encoded_2718())
     }
 
+    fn set_l1_operator_fee_reservation(&mut self, fee: U256) {
+        self.cost = self.inner.cost.saturating_add(fee);
+    }
+
     fn validity_conditions(&self) -> &crate::ValidityConditions {
         self.validity_conditions.as_deref().unwrap_or_else(|| crate::ValidityConditions::empty())
     }
 
-    fn as_eip8130(&self) -> Option<&Eip8130Signed> {
-        self.inner.transaction().inner().as_eip8130()
+    fn as_base_tx(&self) -> Option<&TxBaseSigned> {
+        self.inner.transaction().inner().as_base_tx()
     }
 
-    fn eip8130_nonce_channel_key(&self) -> Option<U256> {
-        let signed = self.as_eip8130()?;
+    fn base_tx_nonce_channel_key(&self) -> Option<U256> {
+        let signed = self.as_base_tx()?;
         let nonce_key = signed.tx().nonce_key;
-        (!nonce_key.is_zero() && nonce_key != Eip8130Constants::NONCE_KEY_MAX).then_some(nonce_key)
+        (!nonce_key.is_zero() && nonce_key != TxBaseConstants::NONCE_KEY_MAX).then_some(nonce_key)
     }
 
-    fn eip8130_replay_id(&self) -> Option<B256> {
-        let signed = self.as_eip8130()?;
+    fn base_tx_replay_id(&self) -> Option<B256> {
+        let signed = self.as_base_tx()?;
         // `replay_id` keys mempool dedup/replacement only for nonce-free
         // (`nonce_key == NONCE_KEY_MAX`) transactions, which have no nonce slot.
         // Standard and 2D transactions dedupe/replace on
         // `(sender, nonce_key, nonce_sequence)` under the standard nonce rules,
         // so they must not be tracked by `replay_id` (which excludes fees and
         // would otherwise block legitimate replace-by-fee at the same sequence).
-        if signed.tx().nonce_key != Eip8130Constants::NONCE_KEY_MAX {
+        if !self.is_base_tx_nonce_free() {
             return None;
         }
         Some(signed.tx().replay_id(self.sender()))
     }
 
-    fn is_eip8130_nonce_free(&self) -> bool {
-        self.as_eip8130()
-            .is_some_and(|signed| signed.tx().nonce_key == Eip8130Constants::NONCE_KEY_MAX)
+    fn is_base_tx_nonce_free(&self) -> bool {
+        self.as_base_tx()
+            .is_some_and(|signed| signed.tx().nonce_key == TxBaseConstants::NONCE_KEY_MAX)
     }
 
     fn watch_set(&self) -> Option<&crate::WatchSet> {
@@ -562,6 +701,14 @@ where
 
     fn set_limit_class(&self, limit_class: crate::LimitClass) {
         let _ = self.limit_class.set(limit_class);
+    }
+
+    fn coinbase_tip_backed(&self) -> bool {
+        self.coinbase_tip_backing.is_backed()
+    }
+
+    fn set_coinbase_tip_backed(&self, backed: bool) {
+        self.coinbase_tip_backing.set(backed);
     }
 
     fn metering(&self) -> Option<&MeterBundleResponse> {
@@ -589,16 +736,16 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
+    use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy, transaction::Recovered};
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
     use base_common_chains::ChainConfig;
     use base_common_consensus::{
         BasePooledTransaction as ConsensusPooledTransaction, BasePrimitives, BaseTransactionSigned,
-        Eip8130Constants, Eip8130Signed, TxDeposit, TxEip8130,
+        TxBase, TxBaseConstants, TxBaseSigned, TxDeposit,
     };
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
@@ -610,8 +757,8 @@ mod tests {
     };
 
     use crate::{
-        BasePooledTransaction, BasePooledTx, BaseTransactionValidator, ConfigSlot, InvalidationKey,
-        ValidityOperator, ValidityPredicate, WatchManifest, WatchSet,
+        BasePooledTransaction, BasePooledTx, BaseTransactionValidator, InvalidationKey,
+        ValidityOperator, ValidityPredicate, WatchSet,
     };
 
     fn meter_response(results: usize) -> MeterBundleResponse {
@@ -658,23 +805,22 @@ mod tests {
         BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
     }
 
-    fn eip8130_pooled(nonce_key: U256) -> BasePooledTransaction {
-        eip8130_pooled_with_fees(nonce_key, 0, 1)
+    fn base_tx_pooled(nonce_key: U256) -> BasePooledTransaction {
+        base_tx_pooled_with_fees(nonce_key, 0, 1)
     }
 
-    fn eip8130_pooled_with_fees(
+    fn base_tx_pooled_with_fees(
         nonce_key: U256,
         max_priority_fee_per_gas: u128,
         max_fee_per_gas: u128,
     ) -> BasePooledTransaction {
-        let signer = signer();
-        let tx = TxEip8130 {
+        sign_base_tx(TxBase {
             chain_id: ChainConfig::mainnet().chain_id,
             sender: None,
             nonce_key,
             nonce_sequence: 0,
             valid_after: 0,
-            valid_before: if nonce_key == Eip8130Constants::NONCE_KEY_MAX { 5 } else { 0 },
+            valid_before: if nonce_key == TxBaseConstants::NONCE_KEY_MAX { 5 } else { 0 },
             max_priority_fee_per_gas,
             max_fee_per_gas,
             gas_limit: 50_000,
@@ -682,11 +828,15 @@ mod tests {
             calls: Vec::new(),
             metadata: Bytes::new(),
             payer: None,
-        };
+        })
+    }
+
+    fn sign_base_tx(tx: TxBase) -> BasePooledTransaction {
+        let signer = signer();
         let signature = signer.sign_hash_sync(&tx.sender_signature_hash()).unwrap();
         let signed =
-            Eip8130Signed::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
-        let pooled = ConsensusPooledTransaction::Eip8130(signed);
+            TxBaseSigned::new(tx, Bytes::from(signature.as_bytes().to_vec()), Bytes::new());
+        let pooled = ConsensusPooledTransaction::Base(signed);
         BasePooledTransaction::from_pooled(Recovered::new_unchecked(pooled, signer.address()))
     }
 
@@ -729,10 +879,23 @@ mod tests {
     }
 
     #[test]
-    fn nonce_free_eip8130_skips_protocol_nonce_check() {
-        assert!(eip8130_pooled(U256::ZERO).requires_nonce_check());
-        assert!(!eip8130_pooled(U256::from(1)).requires_nonce_check());
-        assert!(!eip8130_pooled(Eip8130Constants::NONCE_KEY_MAX).requires_nonce_check());
+    fn only_max_nonce_key_base_tx_is_nonce_free() {
+        for (tx, nonce_free) in [
+            (eip1559_pooled_with_fees(1, 2), false),
+            (base_tx_pooled(U256::ZERO), false),
+            (base_tx_pooled(U256::from(1)), false),
+            (base_tx_pooled(TxBaseConstants::NONCE_KEY_MAX), true),
+        ] {
+            assert_eq!(tx.is_base_tx_nonce_free(), nonce_free);
+            assert_eq!(tx.base_tx_replay_id().is_some(), nonce_free);
+        }
+    }
+
+    #[test]
+    fn nonce_free_base_tx_skips_protocol_nonce_check() {
+        assert!(base_tx_pooled(U256::ZERO).requires_nonce_check());
+        assert!(!base_tx_pooled(U256::from(1)).requires_nonce_check());
+        assert!(!base_tx_pooled(TxBaseConstants::NONCE_KEY_MAX).requires_nonce_check());
     }
 
     fn balance_predicate() -> ValidityPredicate {
@@ -772,50 +935,47 @@ mod tests {
     }
 
     #[test]
-    fn eip8130_replacement_requires_both_fees_to_rise() {
-        let existing = eip8130_pooled_with_fees(U256::ZERO, 10, 100);
+    fn base_tx_replacement_requires_both_fees_to_rise() {
+        let existing = base_tx_pooled_with_fees(U256::ZERO, 10, 100);
         let bumps = PriceBumpConfig::default();
 
         // A zero priority fee does not exempt the replacement from the bump.
         assert!(
             existing
-                .is_replacement_underpriced(&eip8130_pooled_with_fees(U256::ZERO, 0, 200), &bumps)
+                .is_replacement_underpriced(&base_tx_pooled_with_fees(U256::ZERO, 0, 200), &bumps)
         );
         assert!(
             existing
-                .is_replacement_underpriced(&eip8130_pooled_with_fees(U256::ZERO, 10, 110), &bumps)
+                .is_replacement_underpriced(&base_tx_pooled_with_fees(U256::ZERO, 10, 110), &bumps)
         );
         assert!(
             existing
-                .is_replacement_underpriced(&eip8130_pooled_with_fees(U256::ZERO, 11, 109), &bumps)
+                .is_replacement_underpriced(&base_tx_pooled_with_fees(U256::ZERO, 11, 109), &bumps)
         );
         assert!(
             !existing
-                .is_replacement_underpriced(&eip8130_pooled_with_fees(U256::ZERO, 11, 110), &bumps)
+                .is_replacement_underpriced(&base_tx_pooled_with_fees(U256::ZERO, 11, 110), &bumps)
         );
     }
 
     #[test]
-    fn eip8130_with_validity_predicates_uses_relaxed_replacement_rule() {
-        let existing = eip8130_pooled_with_fees(U256::ZERO, 10, 100)
-            .with_validity_predicates(vec![balance_predicate()]);
-        // Zero tip and a higher max fee is accepted: both transactions carry
-        // validity predicates, so the relaxed rule runs before the EIP-8130
-        // bump that requires both fee fields to rise.
-        let replacement = eip8130_pooled_with_fees(U256::ZERO, 0, 101)
-            .with_validity_predicates(vec![balance_predicate()]);
-        assert!(!existing.is_replacement_underpriced(&replacement, &PriceBumpConfig::default()));
+    fn base_tx_with_validity_predicates_requires_both_fees_to_rise() {
+        let bumps = PriceBumpConfig::default();
+        let with_predicates = |max_priority_fee_per_gas, max_fee_per_gas| {
+            base_tx_pooled_with_fees(U256::ZERO, max_priority_fee_per_gas, max_fee_per_gas)
+                .with_validity_predicates(vec![balance_predicate()])
+        };
+        let existing = with_predicates(10, 100);
 
-        let unchanged_max_fee = eip8130_pooled_with_fees(U256::ZERO, 100, 100)
-            .with_validity_predicates(vec![balance_predicate()]);
-        assert!(
-            existing.is_replacement_underpriced(&unchanged_max_fee, &PriceBumpConfig::default())
-        );
+        assert!(existing.is_replacement_underpriced(&with_predicates(0, 101), &bumps));
+        assert!(existing.is_replacement_underpriced(&with_predicates(10, 110), &bumps));
+        assert!(existing.is_replacement_underpriced(&with_predicates(11, 109), &bumps));
+        assert!(!existing.is_replacement_underpriced(&with_predicates(11, 110), &bumps));
     }
 
     #[test]
     fn in_memory_size_includes_watch_keys() {
-        let transaction = eip8130_pooled(U256::ZERO);
+        let transaction = base_tx_pooled(U256::ZERO);
         let size_without_keys = transaction.size();
         let watch_set = WatchSet::new()
             .watch(InvalidationKey::Balance(Address::ZERO))
@@ -824,36 +984,134 @@ mod tests {
 
         transaction.set_watch_set(watch_set);
 
-        assert_eq!(transaction.size(), size_without_keys + keys_size);
+        assert!(
+            transaction.size() >= size_without_keys + 2 * keys_size,
+            "the keys are held by the transaction and again by the invalidation index"
+        );
     }
 
     #[test]
-    fn in_memory_size_includes_manifest_slots() {
-        let transaction = eip8130_pooled(U256::ZERO);
-        let size_without_slots = transaction.size();
-        let manifest = WatchManifest::new(
-            vec![
-                ConfigSlot { address: Address::ZERO, slot: U256::ZERO, expected: U256::ZERO },
-                ConfigSlot {
-                    address: Address::repeat_byte(1),
-                    slot: U256::from(1),
-                    expected: U256::from(2),
-                },
-            ],
-            Address::ZERO,
-            U256::ZERO,
-            u64::MAX,
+    fn in_memory_size_includes_the_cached_encoding() {
+        const METADATA_LEN: usize = 1_024;
+        let small = base_tx_pooled(U256::ZERO);
+        let large = sign_base_tx(TxBase {
+            metadata: Bytes::from(vec![0xAB; METADATA_LEN]),
+            ..small.as_base_tx().unwrap().tx().clone()
+        });
+
+        assert!(
+            large.size() >= small.size() + 2 * METADATA_LEN,
+            "metadata is held decoded and again in the cached encoding"
         );
-        let slots_size = core::mem::size_of_val(manifest.config_slots());
+    }
 
-        transaction.set_watch_manifest(manifest);
+    #[test]
+    fn in_memory_size_is_unchanged_when_the_encoding_is_cached() {
+        let transaction = base_tx_pooled(U256::ZERO);
+        let size = transaction.size();
 
-        assert_eq!(transaction.size(), size_without_slots + slots_size);
+        assert!(!transaction.encoded_2718().is_empty());
+
+        assert_eq!(transaction.size(), size, "pooled size must not change while pooled");
+    }
+
+    fn eip1559_encoded() -> (Bytes, Address) {
+        let signer = signer();
+        let tx = TxEip1559 {
+            chain_id: ChainConfig::mainnet().chain_id,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            input: Bytes::from(vec![0xAB; 64]),
+            ..Default::default()
+        };
+        let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+        let signed: BaseTransactionSigned = tx.into_signed(signature).into();
+        (signed.encoded_2718().into(), signer.address())
+    }
+
+    #[test]
+    fn decode_2718_with_sender_reuses_the_received_encoding() {
+        let (encoded, sender) = eip1559_encoded();
+
+        let pooled =
+            <BasePooledTransaction>::decode_2718_with_sender(encoded.clone(), sender).unwrap();
+
+        assert_eq!(pooled.sender(), sender);
+        assert_eq!(pooled.encoded_length(), encoded.len());
+        assert_eq!(pooled.encoded_2718(), &encoded);
+        assert_eq!(
+            pooled.encoded_2718().as_ptr(),
+            encoded.as_ptr(),
+            "the cache shares the received bytes instead of re-encoding them"
+        );
+    }
+
+    #[test]
+    fn decode_2718_with_sender_excludes_trailing_bytes_from_the_encoding() {
+        let (encoded, sender) = eip1559_encoded();
+        let mut with_trailing = encoded.to_vec();
+        with_trailing.extend_from_slice(&[0xFF; 8]);
+
+        let pooled =
+            <BasePooledTransaction>::decode_2718_with_sender(with_trailing.into(), sender).unwrap();
+
+        assert_eq!(pooled.encoded_2718(), &encoded, "L1 fee and DA size use the canonical bytes");
+    }
+
+    /// Caching a non-canonical envelope would charge the L1 fee on bytes that sealed blocks do
+    /// not carry. Each such input must be rejected or cached as its canonical encoding.
+    #[test]
+    fn decode_2718_with_sender_never_caches_non_canonical_envelopes() {
+        let legacy: BaseTransactionSigned = TxLegacy {
+            chain_id: Some(ChainConfig::mainnet().chain_id),
+            nonce: 1,
+            gas_price: 2,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            ..Default::default()
+        }
+        .into_signed(Signature::test_signature())
+        .into();
+        let legacy = Bytes::from(legacy.encoded_2718());
+        let (typed, sender) = eip1559_encoded();
+        let tagged_legacy = Bytes::from([&[0x00][..], legacy.as_ref()].concat());
+        let untyped_body = typed.slice(1..);
+
+        for (case, input, canonical) in [
+            ("0x00-tagged legacy", tagged_legacy, legacy),
+            ("typed body without type byte", untyped_body, typed),
+        ] {
+            if let Ok(pooled) = <BasePooledTransaction>::decode_2718_with_sender(input, sender) {
+                assert_eq!(pooled.encoded_2718(), &canonical, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_2718_with_sender_rejects_malformed_bytes() {
+        let (encoded, sender) = eip1559_encoded();
+
+        let truncated = encoded.slice(..encoded.len() - 1);
+
+        assert!(<BasePooledTransaction>::decode_2718_with_sender(truncated, sender).is_err());
+    }
+
+    #[test]
+    fn l1_operator_fee_reservation_replaces_previous_reservation() {
+        let mut transaction = eip1559_pooled_with_fees(0, 1_000);
+        let l2_cost = U256::from(21_000u64 * 1_000);
+        assert_eq!(*transaction.cost(), l2_cost);
+
+        transaction.set_l1_operator_fee_reservation(U256::from(5));
+        assert_eq!(*transaction.cost(), l2_cost + U256::from(5));
+
+        transaction.set_l1_operator_fee_reservation(U256::from(7));
+        assert_eq!(*transaction.cost(), l2_cost + U256::from(7));
     }
 
     #[test]
     fn metering_defaults_to_none() {
-        let transaction = eip8130_pooled(U256::ZERO);
+        let transaction = base_tx_pooled(U256::ZERO);
 
         assert!(transaction.metering().is_none());
     }
@@ -861,14 +1119,14 @@ mod tests {
     #[test]
     fn retains_metering() {
         let metering = meter_response(1);
-        let transaction = eip8130_pooled(U256::ZERO).with_metering(metering.clone());
+        let transaction = base_tx_pooled(U256::ZERO).with_metering(metering.clone());
 
         assert_eq!(transaction.metering(), Some(&metering));
     }
 
     #[test]
     fn clone_shares_metering_arc() {
-        let transaction = eip8130_pooled(U256::ZERO).with_metering(meter_response(1));
+        let transaction = base_tx_pooled(U256::ZERO).with_metering(meter_response(1));
         let cloned = transaction.clone();
 
         assert!(
@@ -882,7 +1140,7 @@ mod tests {
 
     #[test]
     fn in_memory_size_includes_metering_results() {
-        let transaction = eip8130_pooled(U256::ZERO);
+        let transaction = base_tx_pooled(U256::ZERO);
         let size_without_metering = transaction.size();
         let metering = meter_response(2);
         let results_size = core::mem::size_of_val(metering.results.as_slice());
@@ -899,7 +1157,7 @@ mod tests {
 
     #[test]
     fn in_memory_size_includes_opcode_gas_heap() {
-        let transaction = eip8130_pooled(U256::ZERO);
+        let transaction = base_tx_pooled(U256::ZERO);
         let size_without_metering = transaction.size();
         let opcode = OpcodeGas {
             contract_address: Address::ZERO,
@@ -928,7 +1186,7 @@ mod tests {
 
     #[test]
     fn validity_clones_share_partitioned_batch_count_and_allocated_size() {
-        let transaction = eip8130_pooled(U256::ZERO);
+        let transaction = base_tx_pooled(U256::ZERO);
         let bare_size = transaction.size();
         let balance = ValidityPredicate::Balance {
             address: Address::ZERO,
@@ -971,7 +1229,7 @@ mod tests {
             value: U256::from(1),
         };
         let transaction =
-            eip8130_pooled(U256::ZERO).with_validity_predicates(vec![predicate.clone()]);
+            base_tx_pooled(U256::ZERO).with_validity_predicates(vec![predicate.clone()]);
 
         assert_eq!(transaction.validity_predicates().collect::<Vec<_>>(), [&predicate]);
         assert!(transaction.validity_conditions().contains(&predicate));

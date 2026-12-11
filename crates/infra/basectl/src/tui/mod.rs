@@ -2,11 +2,15 @@
 
 /// Application frame layout and help sidebar.
 mod app_frame;
-pub use app_frame::{AppFrame, AppLayout};
+pub use app_frame::{AppFrame, AppLayout, ConsensusBadge};
 
 /// Default web browser launcher.
 mod browser;
 pub use browser::Browser;
+
+/// Plain-text clipboard helper.
+mod clipboard;
+pub use clipboard::Clipboard;
 
 /// Keybinding display types.
 mod keybinding;

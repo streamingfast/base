@@ -9,21 +9,24 @@
 
 mod guard;
 pub use guard::{
-    Admission, AdmissionRecord, DEFAULT_PAYMENT_LIMIT, DEFAULT_SIGNATURE_LIMIT, GuardLimits,
-    LimitClass, LimitRejection, MempoolGuard,
+    Admission, AdmissionRecord, DEFAULT_ALLOWLISTED_PAYMENT_LIMIT, DEFAULT_PAYMENT_LIMIT,
+    GuardLimits, LimitClass, LimitRejection, MempoolGuard,
 };
 
 mod invalidation;
-pub use invalidation::{InvalidationIndex, InvalidationKey, WatchSet};
+pub use invalidation::{InvalidationIndex, InvalidationKey, WatchSet, Watchers};
 
 mod manifest;
-pub use manifest::{ConfigSlot, ManifestStale, WatchManifest};
+pub use manifest::{ManifestStale, WatchManifest};
+
+mod unix_millis;
+pub use unix_millis::UnixMillis;
 
 mod limits;
 pub use limits::{InflightCounters, PayerBook};
 
 mod validator;
-pub use validator::{BaseL1BlockInfo, BaseTransactionValidator, BaseTxPoolError, LimitClassCache};
+pub use validator::{BaseL1BlockInfo, BaseTransactionValidator, BaseTxPoolError};
 
 mod best;
 
@@ -44,17 +47,29 @@ pub use validity_authorization::{ValidityAuthorization, ValidityAuthorizationErr
 
 mod validity;
 pub use validity::{
-    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, FIRST_POOL_FLASHBLOCK_INDEX,
-    PredicateContext, TransactionValidity, ValidityOperator, ValidityPredicate,
-    ValidityPredicateError, ValidityPredicateKind, deserialize_bounded_predicates,
+    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, PredicateContext,
+    TransactionValidity, ValidityOperator, ValidityPredicate, ValidityPredicateError,
+    ValidityPredicateKind, deserialize_bounded_predicates,
 };
 
+mod predicate_index;
+#[cfg(test)]
+pub use predicate_index::test_utils;
+pub use predicate_index::{
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ParkedPredicateIndex, StateChangeEffects,
+    ValidityPredicateEvaluation, ValidityPredicateKey,
+};
+
+mod dormancy;
+pub use dormancy::{BuildParks, DormancyBuild, ValidityDormancyMode};
+
 mod block_expiry;
-pub use block_expiry::{BlockExpiryIndex, ExpiryPosition, FlashblockExpiry};
+pub use block_expiry::BlockExpiryIndex;
 
 mod transaction;
 pub use transaction::{
-    BasePooledTransaction, BasePooledTx, TimestampedTransaction, unix_time_millis,
+    BasePooledTransaction, BasePooledTx, CoinbaseTipBacking, TimestampedTransaction,
+    unix_time_millis,
 };
 
 mod ordering;
@@ -65,8 +80,9 @@ pub use ordering::{
 
 mod parking;
 pub use parking::{
-    BestTransactionLane, BestTransactionLaneState, BestTransactionsHold, HOLD_INTERRUPT_INTERVAL,
-    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions,
+    BestTransactionLane, BestTransactionLaneState, BestTransactionsHold, DormancyWake,
+    HOLD_INTERRUPT_INTERVAL, ParkableBestTransactions, ParkableTransactionPool,
+    ParkedBestTransactions, WokenLane,
 };
 
 mod pool;

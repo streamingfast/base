@@ -9,6 +9,9 @@
 
 extern crate alloc;
 
+mod feature;
+pub use feature::BaseFeature;
+
 mod params;
 pub use params::FeeConfig;
 
@@ -29,9 +32,8 @@ pub use system::{
 
 mod chain;
 pub use chain::{
-    AddressList, BaseUpgrade, BaseUpgradeConfig, Roles, RuntimeUpgradeRegistry,
-    RuntimeUpgradeRegistryEntry, UpgradeActivation, UpgradeActivationOverrides,
-    UpgradeActivationSink, UpgradeConfig,
+    BaseUpgrade, BaseUpgradeConfig, RuntimeUpgradeRegistry, RuntimeUpgradeRegistryEntry,
+    UpgradeActivation, UpgradeActivationOverrides, UpgradeActivationSink, UpgradeConfig,
 };
 
 mod genesis;

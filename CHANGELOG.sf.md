@@ -1,3 +1,26 @@
+## v1.7.0-fh3.1
+
+### Changed
+
+* Rebased on upstream Base `v1.7.0` (with `v1.5.7`), recommended for Base mainnet and Base Sepolia
+  with no deadline. It moves `base-reth-node` to reth `v2.8.1`. Uses `streamingfast/reth`
+  `base-v2.8.1-fh3.1` and `streamingfast/evm` `v0.39.0-sf`; `firehose-tracer` stays on
+  5.7.0 and the Firehose block model is unchanged.
+* Upstream renames EIP-8130 transactions (type `0x79`) to Base transactions and removes the
+  Keystore, so `account_changes` only carries delegation entries and `sender_auth` only k1
+  signatures. They are still traced as `TRX_TYPE_ACCOUNT_ABSTRACTION`.
+* Upstream adds gas-limit billing, gated by Everest (not scheduled on any Base network): every
+  non-deposit transaction is billed and reported for its whole gas limit, with no gas refund. A
+  Base transaction whose payer is also the block beneficiary now records its tip as a fee reward
+  instead of a gas refund.
+
+### Removed
+
+* Remove `--firehose-flashblocks-url` and the partial-block streamer behind it. Upstream removes
+  flashblocks support from the node, and Base publishes no flashblocks since Denim. A node started
+  with the flag now fails to parse its arguments. Upstream also removes `--flashblocks-url`,
+  `--websocket-url`, `--max-pending-blocks-depth` and `--flashblocks.ping-interval`.
+
 ## v1.5.6-fh3.1-2
 
 ### Changed

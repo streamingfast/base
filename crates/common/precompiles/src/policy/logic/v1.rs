@@ -424,121 +424,29 @@ impl<S: PolicyAccounting> PolicyRegistryLogic<S> for PolicyRegistryV1 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, vec, vec::Vec};
+    use alloc::{vec, vec::Vec};
 
-    use alloy_primitives::{Address, LogData, U256, address};
+    use alloy_primitives::{Address, U256, address};
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::{BasePrecompileError, Result};
+    use rstest::rstest;
 
     use crate::{
-        IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyAccounting, PolicyRegistryLogic,
+        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryLogic,
         PolicyRegistryV1,
     };
 
-    const REGISTRY: Address = address!("0x8453000000000000000000000000000000000002");
     const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
     const ALICE: Address = address!("0xA000000000000000000000000000000000000001");
     const BOB: Address = address!("0xB000000000000000000000000000000000000001");
     const NEW_ADMIN: Address = address!("0x2000000000000000000000000000000000000002");
     const LOGIC: PolicyRegistryV1 = PolicyRegistryV1;
 
-    // --- Self-contained in-memory fake (no dependency on `common::test_utils`, so shared
-    //     test scaffolding can never drift this frozen version's coverage) ---
-
-    /// Minimal [`PolicyAccounting`] backed by in-memory maps. `delete_*` removes the key so
-    /// its read semantics match `Mapping::delete` (a zeroed slot), not a written zero value.
-    #[derive(Debug)]
-    struct FakePolicyAccounting {
-        caller: Address,
-        initialized: bool,
-        policies: BTreeMap<u64, U256>,
-        members: BTreeMap<(u64, Address), bool>,
-        pending_admins: BTreeMap<u64, Address>,
-        next_counter: u64,
-        events: Vec<LogData>,
-    }
-
-    impl FakePolicyAccounting {
-        fn new() -> Self {
-            Self {
-                caller: ADMIN,
-                initialized: false,
-                policies: BTreeMap::new(),
-                members: BTreeMap::new(),
-                pending_admins: BTreeMap::new(),
-                next_counter: 0,
-                events: Vec::new(),
-            }
-        }
-    }
-
-    impl PolicyAccounting for FakePolicyAccounting {
-        fn registry_address(&self) -> Address {
-            REGISTRY
-        }
-        fn caller(&self) -> Address {
-            self.caller
-        }
-        fn read_policy_word(&self, policy_id: u64) -> Result<U256> {
-            Ok(self.policies.get(&policy_id).copied().unwrap_or(U256::ZERO))
-        }
-        fn write_policy_word(&mut self, policy_id: u64, word: U256) -> Result<()> {
-            self.policies.insert(policy_id, word);
-            Ok(())
-        }
-        fn read_member(&self, policy_id: u64, account: Address) -> Result<bool> {
-            Ok(self.members.get(&(policy_id, account)).copied().unwrap_or(false))
-        }
-        fn set_member(&mut self, policy_id: u64, account: Address) -> Result<()> {
-            self.members.insert((policy_id, account), true);
-            Ok(())
-        }
-        fn delete_member(&mut self, policy_id: u64, account: Address) -> Result<()> {
-            self.members.remove(&(policy_id, account));
-            Ok(())
-        }
-        fn read_pending_admin(&self, policy_id: u64) -> Result<Address> {
-            Ok(self.pending_admins.get(&policy_id).copied().unwrap_or(Address::ZERO))
-        }
-        fn write_pending_admin(&mut self, policy_id: u64, admin: Address) -> Result<()> {
-            self.pending_admins.insert(policy_id, admin);
-            Ok(())
-        }
-        fn delete_pending_admin(&mut self, policy_id: u64) -> Result<()> {
-            self.pending_admins.remove(&policy_id);
-            Ok(())
-        }
-        fn read_next_counter(&self) -> Result<u64> {
-            Ok(self.next_counter)
-        }
-        fn write_next_counter(&mut self, counter: u64) -> Result<()> {
-            self.next_counter = counter;
-            Ok(())
-        }
-        fn emit_event(&mut self, log: LogData) -> Result<()> {
-            self.events.push(log);
-            Ok(())
-        }
-        fn mark_initialized(&mut self) -> Result<()> {
-            self.initialized = true;
-            Ok(())
-        }
-
-        // V1 has no composite policies; this fake never stores children.
-        fn read_children(&self, _policy_id: u64) -> Result<Vec<u64>> {
-            Ok(Vec::new())
-        }
-
-        fn write_children(&mut self, _policy_id: u64, _child_policy_ids: &[u64]) -> Result<()> {
-            Ok(())
-        }
-    }
-
     type Storage = FakePolicyAccounting;
 
     /// Bare storage (no built-ins seeded), caller = `ADMIN`.
     fn bare() -> Storage {
-        FakePolicyAccounting::new()
+        FakePolicyAccounting::with_caller(ADMIN)
     }
 
     /// Storage with both built-in policies seeded and the counter at 2.
@@ -549,7 +457,7 @@ mod tests {
     }
 
     fn set_caller(storage: &mut Storage, caller: Address) {
-        storage.caller = caller;
+        storage.set_caller(caller);
     }
 
     fn create_allowlist(storage: &mut Storage) -> u64 {
@@ -769,14 +677,6 @@ mod tests {
         assert!(!is_authorized(&rt, id, ALICE));
     }
 
-    #[test]
-    fn update_allowlist_on_blocklist_policy_reverts() {
-        let mut rt = initialized();
-        let id = create_blocklist(&mut rt);
-        let err = LOGIC.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap_err();
-        assert!(matches!(err, BasePrecompileError::Revert(_)));
-    }
-
     // --- BLOCKLIST membership ---
 
     #[test]
@@ -797,14 +697,6 @@ mod tests {
     }
 
     #[test]
-    fn update_blocklist_on_allowlist_policy_reverts() {
-        let mut rt = initialized();
-        let id = create_allowlist(&mut rt);
-        let err = LOGIC.update_blocklist(&mut rt, id, true, vec![ALICE]).unwrap_err();
-        assert!(matches!(err, BasePrecompileError::Revert(_)));
-    }
-
-    #[test]
     fn update_blocklist_too_many_accounts_reverts() {
         let mut rt = initialized();
         let id = create_blocklist(&mut rt);
@@ -816,24 +708,6 @@ mod tests {
                 maxBatchSize: U256::from(PolicyRegistryV1::MAX_ACCOUNTS_PER_BATCH),
             })
         );
-    }
-
-    #[test]
-    fn update_allowlist_on_blocklist_policy_by_non_admin_reverts_with_incompatible_type() {
-        let mut rt = initialized();
-        let id = create_blocklist(&mut rt);
-        set_caller(&mut rt, ALICE);
-        let err = LOGIC.update_allowlist(&mut rt, id, true, vec![BOB]).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
-    }
-
-    #[test]
-    fn update_blocklist_on_allowlist_policy_by_non_admin_reverts_with_incompatible_type() {
-        let mut rt = initialized();
-        let id = create_allowlist(&mut rt);
-        set_caller(&mut rt, ALICE);
-        let err = LOGIC.update_blocklist(&mut rt, id, true, vec![BOB]).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {}));
     }
 
     // --- createPolicyWithAccounts ---
@@ -951,49 +825,12 @@ mod tests {
     }
 
     #[test]
-    fn finalize_update_admin_without_pending_reverts() {
-        let mut rt = initialized();
-        let id = create_allowlist(&mut rt);
-        let err = LOGIC.finalize_update_admin(&mut rt, id).unwrap_err();
-        assert!(matches!(err, BasePrecompileError::Revert(_)));
-    }
-
-    #[test]
-    fn stage_update_admin_unauthorized_reverts() {
-        let mut rt = initialized();
-        let id = create_allowlist(&mut rt);
-        set_caller(&mut rt, ALICE);
-        let err = LOGIC.stage_update_admin(&mut rt, id, NEW_ADMIN).unwrap_err();
-        assert!(matches!(err, BasePrecompileError::Revert(_)));
-    }
-
-    #[test]
     fn finalize_update_admin_unauthorized_reverts() {
         let mut rt = initialized();
         let id = create_allowlist(&mut rt);
         LOGIC.stage_update_admin(&mut rt, id, NEW_ADMIN).unwrap();
         set_caller(&mut rt, ALICE);
         let err = LOGIC.finalize_update_admin(&mut rt, id).unwrap_err();
-        assert!(matches!(err, BasePrecompileError::Revert(_)));
-    }
-
-    // --- renounceAdmin ---
-
-    #[test]
-    fn renounce_admin_freezes_policy() {
-        let mut rt = initialized();
-        let id = create_allowlist(&mut rt);
-        LOGIC.renounce_admin(&mut rt, id).unwrap();
-        let err = LOGIC.update_allowlist(&mut rt, id, true, vec![ALICE]).unwrap_err();
-        assert!(matches!(err, BasePrecompileError::Revert(_)));
-    }
-
-    #[test]
-    fn renounce_admin_unauthorized_reverts() {
-        let mut rt = initialized();
-        let id = create_allowlist(&mut rt);
-        set_caller(&mut rt, ALICE);
-        let err = LOGIC.renounce_admin(&mut rt, id).unwrap_err();
         assert!(matches!(err, BasePrecompileError::Revert(_)));
     }
 
@@ -1095,5 +932,69 @@ mod tests {
         let rt = initialized();
         let nonexistent = PolicyRegistryV1::make_id(0, 999);
         assert_eq!(LOGIC.pending_policy_admin(&rt, nonexistent).unwrap(), Address::ZERO);
+    }
+
+    #[rstest]
+    #[case::update_allowlist_on_blocklist(
+        create_blocklist,
+        ADMIN,
+        |mut rt: Storage, id: u64| LOGIC.update_allowlist(&mut rt, id, true, vec![ALICE]),
+        BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
+    )]
+    #[case::update_blocklist_on_allowlist(
+        create_allowlist,
+        ADMIN,
+        |mut rt: Storage, id: u64| LOGIC.update_blocklist(&mut rt, id, true, vec![ALICE]),
+        BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
+    )]
+    #[case::update_allowlist_on_blocklist_as_non_admin(
+        create_blocklist,
+        ALICE,
+        |mut rt: Storage, id: u64| LOGIC.update_allowlist(&mut rt, id, true, vec![ALICE]),
+        BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
+    )]
+    #[case::update_blocklist_on_allowlist_as_non_admin(
+        create_allowlist,
+        ALICE,
+        |mut rt: Storage, id: u64| LOGIC.update_blocklist(&mut rt, id, true, vec![ALICE]),
+        BasePrecompileError::revert(IPolicyRegistry::IncompatiblePolicyType {})
+    )]
+    #[case::finalize_admin_without_pending(
+        create_allowlist,
+        ADMIN,
+        |mut rt: Storage, id: u64| LOGIC.finalize_update_admin(&mut rt, id),
+        BasePrecompileError::revert(IPolicyRegistry::NoPendingAdmin {})
+    )]
+    #[case::stage_admin_as_non_admin(
+        create_allowlist,
+        ALICE,
+        |mut rt: Storage, id: u64| LOGIC.stage_update_admin(&mut rt, id, NEW_ADMIN),
+        BasePrecompileError::revert(IPolicyRegistry::Unauthorized {})
+    )]
+    #[case::update_allowlist_after_renounce(
+        create_allowlist,
+        ADMIN,
+        |mut rt: Storage, id: u64| {
+            LOGIC.renounce_admin(&mut rt, id).unwrap();
+            LOGIC.update_allowlist(&mut rt, id, true, vec![ALICE])
+        },
+        BasePrecompileError::revert(IPolicyRegistry::Unauthorized {})
+    )]
+    #[case::renounce_admin_as_non_admin(
+        create_allowlist,
+        ALICE,
+        |mut rt: Storage, id: u64| LOGIC.renounce_admin(&mut rt, id),
+        BasePrecompileError::revert(IPolicyRegistry::Unauthorized {})
+    )]
+    fn rejected_operation_reverts(
+        #[case] create: fn(&mut Storage) -> u64,
+        #[case] caller: Address,
+        #[case] operation: fn(Storage, u64) -> Result<()>,
+        #[case] expected: BasePrecompileError,
+    ) {
+        let mut rt = initialized();
+        let id = create(&mut rt);
+        set_caller(&mut rt, caller);
+        assert_eq!(operation(rt, id).unwrap_err(), expected);
     }
 }

@@ -3,18 +3,21 @@
 use std::sync::Arc;
 
 use base_builder_cli::Args as BuilderArgs;
-use base_builder_core::BuilderApiExtension;
+use base_builder_core::{
+    BuilderApiExtension, NativePayloadServiceBuilder, SequencerLeadershipProbe,
+};
 use base_builder_metering::MeteringStoreExtension;
-use base_builder_multiplex::MultiplexingServiceBuilder;
 use base_consensus_cli::{
     CliMetrics, ConsensusNodeArgs, ConsensusNodeConfigArgs, ConsensusNodeOverrides,
     ConsensusNodeStartOptions, EmbeddedSequencerConsensusNodeConfigArgs,
 };
+use base_consensus_engine::{EngineEndpoint, InMemoryTransport};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_cli::{
     ExecutionNodeConfigArgs, StandardBaseRethNode, chainspec::chain_value_parser,
 };
 use base_node_runner::BaseNodeRunner;
+use base_observability_events::{GlobalTransactionEventWriter, TransactionEventGate};
 use base_shadow_indexer::{ShadowIndexerConfig, ShadowIndexerExtension};
 use base_txpool_rpc::{
     SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
@@ -24,8 +27,9 @@ use base_upgrade_signal::UpgradeSignalStartupMode;
 use clap::Args;
 use reth_cli_runner::CliRunner;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
-use crate::{commands::rpc::engine_ipc_url, config::ResolvedChainConfig};
+use crate::config::ResolvedChainConfig;
 
 /// Arguments for `base sequencer`.
 #[derive(Args, Clone, Debug)]
@@ -38,7 +42,7 @@ pub(crate) struct SequencerCommand {
     #[command(flatten)]
     pub(crate) execution: ExecutionNodeConfigArgs,
 
-    /// Embedded builder and Flashblocks arguments.
+    /// Embedded builder arguments.
     #[command(flatten)]
     pub(crate) builder: BuilderArgs,
 
@@ -63,6 +67,23 @@ impl SequencerCommand {
             .upgrade_signal_l1_rpc
             .apply_default_from(&consensus_config.l1_rpc_args.l1_eth_rpc);
         consensus_config.upgrade_signal = builder.rollup_args.upgrade_signal.clone();
+        // The consensus node runs in this process, so its own admin API answers whether this
+        // sequencer is active unless a consensus URL is configured explicitly.
+        let transaction_events = builder.transaction_events.clone();
+        let leadership_config = transaction_events
+            .leadership_config(consensus_config.rpc_flags.local_admin_url())
+            .filter(|_| transaction_events.enabled);
+        if transaction_events.enabled && leadership_config.is_none() {
+            // Journaling must not keep a sequencer from starting, but an ungated journal on a
+            // standby repeats the leader's rows, so say so where the operator will see it.
+            warn!(
+                rpc_disabled = consensus_config.rpc_flags.rpc_disabled,
+                enable_admin = consensus_config.rpc_flags.enable_admin,
+                "transaction event journal is not gated on sequencer leadership: the embedded \
+                 consensus admin RPC is unavailable and no consensus URL is configured; every \
+                 sequencer, standbys included, journals"
+            );
+        }
         let consensus_args = ConsensusNodeArgs::new(consensus_chain, consensus_config);
         let mut rollup_config = consensus_args.load_rollup_config()?;
         Arc::make_mut(&mut execution_chain).block_time = Some(rollup_config.block_time);
@@ -71,19 +92,31 @@ impl SequencerCommand {
         let sequencer_rpc = rollup_args.sequencer.clone();
         let metering_provider: base_builder_core::SharedMeteringProvider =
             Arc::new(builder.build_metering_store());
-        let builder_api_config = builder.builder_api_config()?;
+        let builder_api_config = builder.builder_api_config();
+        // This command builds its `BaseNodeRunner` directly, so it initializes the builder's
+        // transaction event journal itself. The gate keeps the journal to the active sequencer.
+        // A probed gate starts closed: execution serves RPC before the embedded consensus node
+        // can answer, and a sequencer cannot be active before that, so an open gate would only
+        // let every standby journal during startup.
+        let transaction_event_gate = TransactionEventGate::new(leadership_config.is_none());
+        GlobalTransactionEventWriter::init_gated(
+            transaction_events.enabled.then(|| transaction_events.writer_config()),
+            transaction_event_gate.clone(),
+        )?;
         // Build the shadow-indexer config before `into_builder_config` consumes `builder`. The
         // config carries an `enabled` flag (false unless ENABLE_SHADOW_INDEXER is set), so the
         // ExEx is installed unconditionally and no-ops for non-shadow sequencers.
         let shadow_indexer_config = ShadowIndexerConfig::try_from(&builder.shadow_indexer)?;
-        let payload_builder_cutover = builder.payload_builder_cutover;
-        let basic_payload_builder = builder.basic_payload_builder;
         let builder_config = builder.into_builder_config(Arc::clone(&metering_provider))?;
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
         let manifest_precheck_enabled = builder_config.manifest_precheck_enabled;
 
         CliRunner::try_default_runtime()?.run_command_until_exit(|ctx| async move {
+            // Lives until the node stops; dropping it stops the leadership polling.
+            let _leadership_probe = leadership_config
+                .map(|config| SequencerLeadershipProbe::spawn(config, transaction_event_gate))
+                .transpose()?;
             rollup_args
                 .upgrade_signal
                 .apply_startup_to_sinks(
@@ -99,7 +132,6 @@ impl SequencerCommand {
                 rollup_args.upgrade_signal_l1_rpc.upgrade_signal_l1_rpc.clone();
             let execution =
                 execution.into_runtime_config(execution_chain).with_unified_auth_endpoint();
-            let l2_engine_rpc = engine_ipc_url(execution.auth_ipc_path())?;
 
             let task_executor = ctx.task_executor.clone();
             let builder = execution.into_default_node_builder(ctx)?;
@@ -107,11 +139,7 @@ impl SequencerCommand {
                 .with_da_config(da_config)
                 .with_gas_limit_config(gas_limit_config)
                 .with_manifest_precheck_enabled(manifest_precheck_enabled)
-                .with_service_builder(
-                    MultiplexingServiceBuilder::new(builder_config)
-                        .with_cutover_enabled(payload_builder_cutover)
-                        .with_basic_only(basic_payload_builder),
-                );
+                .with_service_builder(NativePayloadServiceBuilder::new(builder_config));
             runner.install_ext::<MeteringStoreExtension>(Arc::clone(&metering_provider));
             runner.install_ext::<TxPoolRpcExtension>(TxPoolRpcConfig { sequencer_rpc });
             runner.install_ext::<BuilderApiExtension>(
@@ -137,6 +165,10 @@ impl SequencerCommand {
             let _upgrade_countdown_metrics =
                 CliMetrics::spawn_upgrade_countdown_recorder(rollup_config.clone());
 
+            let l2_engine = EngineEndpoint::InMemory {
+                transport: InMemoryTransport { module: launched.auth_module },
+                engine_api: launched.engine_api,
+            };
             let handle = launched.handle;
             // Keep the execution node handle alive until both services have coordinated shutdown.
             let execution_node = handle.node;
@@ -147,7 +179,7 @@ impl SequencerCommand {
                 ConsensusNodeStartOptions::new(rollup_config)
                     .with_payload_ready(launched.payload_ready)
                     .with_overrides(ConsensusNodeOverrides::embedded_execution(
-                        l2_engine_rpc,
+                        l2_engine,
                         upgrade_signal_l1_rpc,
                     ))
                     .with_cancellation(consensus_cancellation.clone())
@@ -211,10 +243,8 @@ mod tests {
             "30333",
             "--rpc.port",
             "9546",
-            "--builder.max_gas_per_txn",
-            "30000000",
-            "--flashblocks.port",
-            "1112",
+            "--builder.predicate-eval-hard-cutoff-ms",
+            "25",
             "--rollup.sequencer",
             "http://localhost:8545",
             "--rollup.sequencer-headers",
@@ -232,8 +262,7 @@ mod tests {
 
         assert_eq!(sequencer.execution.network.port, 30333);
         assert_eq!(sequencer.consensus.rpc_flags.listen_port, 9546);
-        assert_eq!(sequencer.builder.max_gas_per_txn, Some(30_000_000));
-        assert_eq!(sequencer.builder.flashblocks.flashblocks_port, 1112);
+        assert_eq!(sequencer.builder.predicate_eval_hard_cutoff_ms, 25);
         assert_eq!(
             sequencer.builder.rollup_args.sequencer.as_deref(),
             Some("http://localhost:8545")
@@ -432,84 +461,6 @@ mod tests {
             .to_string();
         assert_eq!(b_err, s_err);
         assert!(b_err.contains(no_dry_str));
-    }
-
-    /// The unified binary's `sequencer` command flattens `base_builder_cli::Args` and hands the
-    /// resulting [`BuilderConfig`](base_builder_core::BuilderConfig) to
-    /// `MultiplexingServiceBuilder`, which owns the native payload builder's config. This drives
-    /// that whole chain from CLI arguments, including the inert cases.
-    #[test]
-    fn sequencer_schedule_wiring_feeds_the_multiplexed_native_payload_builder() {
-        use base_builder_multiplex::MultiplexingServiceBuilder;
-
-        fn sequencer_config(
-            extra: &[&str],
-            schedule: Option<&str>,
-        ) -> (base_builder_core::BuilderConfig, base_builder_core::SharedMeteringProvider) {
-            let mut args = ["base", "sequencer", "--p2p.sequencer.key", SEQUENCER_KEY]
-                .map(str::to_string)
-                .to_vec();
-            args.extend(extra.iter().map(|arg| (*arg).to_string()));
-            args.extend(REQUIRED_CONSENSUS_ARGS.iter().map(|arg| (*arg).to_string()));
-            if let Some(schedule) = schedule {
-                args.push("--payload.resource-metering-schedule".to_string());
-                args.push(schedule.to_string());
-            }
-            let cli = BaseCli::try_parse_from(args).expect("sequencer args should parse");
-            let BaseCommand::Sequencer(sequencer) = cli.command else {
-                panic!("expected sequencer command");
-            };
-            let provider: base_builder_core::SharedMeteringProvider =
-                Arc::new(sequencer.builder.build_metering_store());
-            let config = sequencer
-                .builder
-                .into_builder_config(Arc::clone(&provider))
-                .expect("builder config should build");
-            (config, provider)
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let schedule_path = dir.path().join("schedule.json");
-        std::fs::write(
-            &schedule_path,
-            r#"{
-                "version": 1,
-                "dimensions": [{
-                    "name": "compute",
-                    "blockLimit": 1000,
-                    "transactionLimit": 500,
-                    "baseGasWeight": 1,
-                    "operations": [{"name": "SSTORE", "gasUsedWeight": 2, "countCost": 10}],
-                    "dryRun": true
-                }]
-            }"#,
-        )
-        .expect("write schedule");
-        let schedule_str = schedule_path.to_str().expect("utf-8 schedule path");
-
-        // Switch on with a schedule: the native payload config the multiplexer derives is active.
-        let (config, provider) =
-            sequencer_config(&["--builder.enable-resource-metering"], Some(schedule_str));
-        assert!(config.resource_metering.enabled);
-        assert!(config.resource_metering.is_active());
-        assert_eq!(config.resource_metering.schedule.dimensions[0].name, "compute");
-        assert!(Arc::ptr_eq(&config.resource_metering.provider, &provider));
-        let multiplexer = MultiplexingServiceBuilder::new(config);
-        assert!(multiplexer.builder_config.resource_metering.is_active());
-        assert!(Arc::ptr_eq(&multiplexer.builder_config.metering_provider, &provider));
-
-        // Switch on without a schedule: Flashblocks metering runs, native budgets stay inert.
-        let (config, _) = sequencer_config(&["--builder.enable-resource-metering"], None);
-        assert!(config.resource_metering.enabled);
-        assert!(!config.resource_metering.is_active());
-        assert!(
-            !MultiplexingServiceBuilder::new(config).builder_config.resource_metering.is_active()
-        );
-
-        // Switch off with a schedule: nothing is metered, on either builder.
-        let (config, _) = sequencer_config(&[], Some(schedule_str));
-        assert!(!config.resource_metering.enabled);
-        assert!(!config.resource_metering.is_active());
     }
 
     #[test]

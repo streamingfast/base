@@ -1,13 +1,13 @@
 //! L1-free sequencing components for extending an existing L2 snapshot.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_eips::{BlockNumHash, eip2718::Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use alloy_rpc_types_engine::PayloadAttributes;
 use async_trait::async_trait;
 use base_common_consensus::{Predeploys, TxDeposit};
-use base_common_genesis::{RollupConfig, SystemConfig};
+use base_common_genesis::{BaseFeature, RollupConfig, SystemConfig};
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_consensus_derive::{
     AttributesBuilder, BuilderError, PipelineError, PipelineErrorKind, PipelineResult, Signal,
@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     ConductorClient, DerivationClientResult, EngineActor, EngineDerivationClient, EngineProcessor,
     L1OriginSelectorError, NodeActor, NodeOperatingMode, OriginSelector, PayloadBuilder,
-    QueuedSequencerEngineClient, RecoveryModeGuard, SequencerActor,
-    SequencerEngineRequestCoordinator, UnsafePayloadGossipClient, UnsafePayloadGossipClientError,
+    QueuedSequencerEngineClient, QueuedUnsafePayloadGossipClient, RecoveryModeGuard,
+    SequencerActor, SequencerEngineRequestCoordinator, StandaloneImpersonationQueue,
 };
 
 /// Builds payload attributes by extending the L1 epoch captured in an L2 snapshot.
@@ -36,6 +36,8 @@ pub struct StandaloneAttributesBuilder {
     system_config: SystemConfig,
     prefund: Option<StandalonePrefund>,
     boundary_sequence_number: u64,
+    /// Queue whose deposits follow the system deposits in each block.
+    pub impersonation: Option<StandaloneImpersonationQueue>,
 }
 
 /// One-time account funding applied to the first descendant of a snapshot boundary.
@@ -61,12 +63,19 @@ impl StandaloneAttributesBuilder {
             system_config,
             prefund,
             boundary_sequence_number: l1_info.sequence_number(),
+            impersonation: None,
         }
     }
 }
 
 #[async_trait]
 impl AttributesBuilder for StandaloneAttributesBuilder {
+    fn acknowledge_inserted_transactions(&mut self, transactions: &[Bytes]) {
+        if let Some(queue) = &self.impersonation {
+            queue.retire(transactions);
+        }
+    }
+
     async fn prepare_payload_attributes(
         &mut self,
         l2_parent: L2BlockInfo,
@@ -88,16 +97,21 @@ impl AttributesBuilder for StandaloneAttributesBuilder {
         l1_info_deposit.encode_2718(&mut encoded_l1_info);
 
         let mut transactions = vec![Bytes::from(encoded_l1_info)];
+        let mut gas = self.system_config.gas_limit.saturating_sub(l1_info_deposit.gas_limit);
         // Sub-second progression is conveyed solely by a `BaseTimeUpdateTx` deposit in the
         // transactions list (the payload attributes no longer carry a millis field). Denim is the
         // upgrade that activates the native sub-second block cadence, matching the production
         // stateful attributes builder.
-        if self.rollup_config.is_denim_active(next_l2_time) {
+        if self
+            .rollup_config
+            .is_feature_active_cascading(BaseFeature::SubsecondBlocks, next_l2_time)
+        {
             let base_time =
                 BaseTimeUpdateTx::new(next_l2_timestamp_millis_part).map_err(|error| {
                     PipelineError::AttributesBuilder(BuilderError::BaseTimeUpdate(error)).crit()
                 })?;
             let deposit = base_time.into_deposit_tx(next_l2_block_number);
+            gas = gas.saturating_sub(deposit.gas_limit);
             let mut encoded = Vec::new();
             deposit.encode_2718(&mut encoded);
             transactions.push(encoded.into());
@@ -116,9 +130,13 @@ impl AttributesBuilder for StandaloneAttributesBuilder {
                 is_system_transaction: false,
                 input: Bytes::new(),
             };
+            gas = gas.saturating_sub(deposit.gas_limit);
             let mut encoded = Vec::new();
             deposit.encode_2718(&mut encoded);
             transactions.push(encoded.into());
+        }
+        if let Some(queue) = &self.impersonation {
+            transactions.extend(queue.select(gas));
         }
 
         Ok(BasePayloadAttributes {
@@ -126,10 +144,13 @@ impl AttributesBuilder for StandaloneAttributesBuilder {
                 timestamp: next_l2_time,
                 prev_randao: B256::ZERO,
                 suggested_fee_recipient: Predeploys::SEQUENCER_FEE_VAULT,
-                withdrawals: self.rollup_config.is_canyon_active(next_l2_time).then(Vec::new),
+                withdrawals: self
+                    .rollup_config
+                    .is_feature_active_cascading(BaseFeature::Withdrawals, next_l2_time)
+                    .then(Vec::new),
                 parent_beacon_block_root: self
                     .rollup_config
-                    .is_ecotone_active(next_l2_time)
+                    .is_feature_active_cascading(BaseFeature::BeaconRoots, next_l2_time)
                     .then_some(B256::ZERO),
                 slot_number: None,
                 target_gas_limit: None,
@@ -144,7 +165,7 @@ impl AttributesBuilder for StandaloneAttributesBuilder {
             ),
             min_base_fee: self
                 .rollup_config
-                .is_jovian_active(next_l2_time)
+                .is_feature_active_cascading(BaseFeature::MinBaseFee, next_l2_time)
                 .then(|| self.system_config.min_base_fee.unwrap_or_default()),
         })
     }
@@ -209,20 +230,6 @@ impl EngineDerivationClient for StandaloneDerivationClient {
     }
 }
 
-/// Discards unsafe payload gossip after the payload has been built locally.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StandaloneUnsafePayloadGossipClient;
-
-#[async_trait]
-impl UnsafePayloadGossipClient for StandaloneUnsafePayloadGossipClient {
-    async fn schedule_execution_payload_gossip(
-        &self,
-        _payload: base_common_rpc_types_engine::BaseExecutionPayloadEnvelope,
-    ) -> Result<(), UnsafePayloadGossipClientError> {
-        Ok(())
-    }
-}
-
 /// An L1-free sequencer that extends the unsafe chain of an existing L2 snapshot.
 ///
 /// This node runs the production engine and sequencer actors, but intentionally omits derivation,
@@ -238,6 +245,11 @@ pub struct StandaloneSequencerNode<E: EngineClient> {
     pub attributes_builder: StandaloneAttributesBuilder,
     /// The fixed-origin selector seeded from the snapshot boundary.
     pub origin_selector: StandaloneOriginSelector,
+    /// Delay added to chain timestamps to obtain local scheduling deadlines.
+    ///
+    /// Zero follows absolute chain time. To pace historical state, callers supply the age of
+    /// their validated head's scheduled millisecond timestamp at startup.
+    pub schedule_delay: Duration,
 }
 
 impl<E: EngineClient + 'static> StandaloneSequencerNode<E> {
@@ -259,6 +271,7 @@ impl<E: EngineClient + 'static> StandaloneSequencerNode<E> {
             origin_selector: StandaloneOriginSelector::new(l1_info),
             rollup_config,
             engine_client,
+            schedule_delay: Duration::ZERO,
         }
     }
 
@@ -283,6 +296,7 @@ impl<E: EngineClient + 'static> StandaloneSequencerNode<E> {
             StandaloneDerivationClient,
             engine,
         );
+        // Standalone startup has no canonical input stream to complete follower catch-up.
         let coordinator = SequencerEngineRequestCoordinator::new(
             processor,
             NodeOperatingMode::Sequencer,
@@ -313,15 +327,16 @@ impl<E: EngineClient + 'static> StandaloneSequencerNode<E> {
             conductor: None,
             engine_client: sequencer_engine_client,
             is_active: true,
-            mode: NodeOperatingMode::Sequencer,
+            mode: NodeOperatingMode::IsolatedSequencer,
             shadow_funding: None,
             recovery_mode,
             rollup_config: Arc::clone(&self.rollup_config),
-            unsafe_payload_gossip_client: StandaloneUnsafePayloadGossipClient,
+            unsafe_payload_gossip_client: QueuedUnsafePayloadGossipClient::private(),
             sealer: None,
             pending_stop: None,
             payload_ready: None,
             seal_offset: base_protocol::DEFAULT_SEAL_OFFSET,
+            schedule_delay: self.schedule_delay,
         };
 
         crate::service::spawn_and_wait!(

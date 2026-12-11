@@ -1,19 +1,15 @@
-//! In-process Base client node.
-//!
-//! Replaces Docker-based `ClientContainer` with an in-process node for faster tests.
+//! In-process Base client node for system tests.
 
 use std::{any::Any, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use alloy_primitives::hex::ToHexExt;
 use alloy_rpc_types_engine::JwtSecret;
-use base_builder_core::test_utils::get_available_port;
+use base_execution_base_tx_rpc_node::TxBaseRpcExtension;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_cli::{
     ExecutionUpgradeSignal, ExecutionUpgradeSignalConfig, ExecutionUpgradeSignalRuntimeExtension,
 };
 use base_execution_txpool::ValiditySignatureMode;
-use base_flashblocks::FlashblocksConfig;
-use base_flashblocks_node::FlashblocksExtension;
 use base_node_core::args::RollupArgs;
 use base_node_runner::{BaseNode, BaseNodeExtension, FromExtensionConfig, NodeHooks};
 use base_tx_forwarding::{TxForwardingConfig, TxForwardingExtension};
@@ -37,8 +33,7 @@ use tracing::warn;
 use url::Url;
 
 use super::InProcessNodeRuntime;
-
-type BuiltExtensions = (Vec<Box<dyn BaseNodeExtension>>, Option<FlashblocksConfig>);
+use crate::PortPool;
 
 /// Source for the chain spec used to start an in-process client node.
 #[derive(Debug, Clone)]
@@ -62,8 +57,6 @@ pub struct InProcessClientConfig {
     pub jwt_secret: JwtSecret,
     /// Builder HTTP RPC URL for rollup.sequencer.
     pub builder_rpc_url: String,
-    /// Optional builder Flashblocks WebSocket URL.
-    pub builder_flashblocks_url: Option<String>,
     /// Builder P2P enode for trusted-peers.
     pub builder_p2p_enode: String,
     /// Optional fixed HTTP RPC port (uses random if None).
@@ -80,6 +73,9 @@ pub struct InProcessClientConfig {
     pub persistence_threshold: Option<u64>,
     /// Optional number of unpersisted blocks allowed before Engine API intake is stalled.
     pub persistence_backpressure_threshold: Option<u64>,
+    /// Check the state root task's trie updates against a serial computation on every block,
+    /// logging any difference.
+    pub state_root_task_compare_updates: bool,
     /// Optional transaction forwarding configuration.
     /// When set, the client will forward transactions to builder RPC endpoints.
     pub tx_forwarding_config: Option<TxForwardingConfig>,
@@ -109,7 +105,6 @@ impl InProcessClientConfig {
             datadir: self.datadir.clone(),
             jwt_secret: self.jwt_secret,
             builder_rpc_url: self.builder_rpc_url.clone(),
-            builder_flashblocks_url: self.builder_flashblocks_url.clone(),
             builder_p2p_enode: self.builder_p2p_enode.clone(),
             http_port: self.http_port,
             ws_port: self.ws_port,
@@ -118,6 +113,7 @@ impl InProcessClientConfig {
             metrics_port: self.metrics_port,
             persistence_threshold: self.persistence_threshold,
             persistence_backpressure_threshold: self.persistence_backpressure_threshold,
+            state_root_task_compare_updates: self.state_root_task_compare_updates,
             tx_forwarding_config: self.tx_forwarding_config.clone(),
             validity_signature_mode: self.validity_signature_mode,
             upgrade_signal: self.upgrade_signal.clone(),
@@ -127,8 +123,6 @@ impl InProcessClientConfig {
 }
 
 /// In-process Base client node that syncs from a builder.
-///
-/// This replaces the Docker-based `ClientContainer` for faster test execution.
 pub struct InProcessClient {
     http_api_addr: SocketAddr,
     ws_api_addr: SocketAddr,
@@ -140,6 +134,8 @@ pub struct InProcessClient {
     _runtime: Runtime,
     data_dir: PathBuf,
     _temp_dir: Option<TempDir>,
+    // Retain claims through explicit shutdown and drop them after the runtime on plain drop.
+    _ports: PortPool,
 }
 
 impl std::fmt::Debug for InProcessClient {
@@ -163,6 +159,7 @@ impl InProcessClient {
         );
 
         let (data_dir, temp_dir) = Self::prepare_datadir(config.datadir.clone())?;
+        let mut ports = PortPool::default();
         let runtime = RuntimeBuilder::new(
             config
                 .runtime
@@ -256,7 +253,7 @@ impl InProcessClient {
         node_config.txpool.transactions_backup_path = None;
         let metrics_addr = SocketAddr::new(
             std::net::Ipv4Addr::LOCALHOST.into(),
-            config.metrics_port.unwrap_or_else(get_available_port),
+            config.metrics_port.unwrap_or_else(|| ports.claim()),
         );
         node_config.metrics = MetricArgs { prometheus: Some(metrics_addr), ..Default::default() };
         if config.http_port.is_none()
@@ -266,6 +263,7 @@ impl InProcessClient {
         {
             node_config = node_config.with_unused_ports();
         }
+        config.runtime.bound_engine_memory(&mut node_config);
         if let Some(persistence_threshold) = config.persistence_threshold {
             node_config.engine.persistence_threshold = persistence_threshold;
         }
@@ -274,6 +272,7 @@ impl InProcessClient {
             node_config.engine.persistence_backpressure_threshold =
                 Some(persistence_backpressure_threshold);
         }
+        node_config.engine.state_root_task_compare_updates = config.state_root_task_compare_updates;
 
         let datadir_path = MaybePlatformPath::<DataDirPath>::from(data_dir.clone());
         node_config = node_config
@@ -295,12 +294,8 @@ impl InProcessClient {
             .with_add_ons(base_node.add_ons())
             .on_component_initialized(move |_ctx| Ok(()));
 
-        let (mut extensions, flashblocks_config) = Self::build_extensions(&config)?;
+        let mut extensions = Self::build_extensions(&config);
         extensions.extend(config.extra_extensions);
-        // Flashblocks extension must be installed last: it uses `replace_configured`, which
-        // overwrites RPC methods (e.g. `eth_getTransactionCount`, `eth_subscribe`) that
-        // built-in and caller-supplied extensions alike may register.
-        extensions.push(Box::new(FlashblocksExtension::new(flashblocks_config)));
         let NodeHandle { node: node_handle, node_exit_future } = extensions
             .into_iter()
             .fold(NodeHooks::new(), |b, ext| ext.apply(b))
@@ -331,6 +326,7 @@ impl InProcessClient {
             _runtime: runtime,
             data_dir,
             _temp_dir: temp_dir,
+            _ports: ports,
         })
     }
 
@@ -425,24 +421,9 @@ impl InProcessClient {
         init_db(path, args).wrap_err("Failed to create test database")
     }
 
-    /// Builds the client node's built-in extensions, excluding [`FlashblocksExtension`].
-    ///
-    /// [`FlashblocksExtension`] must be installed last (see [`Self::start`]), since it uses
-    /// `replace_configured` to overwrite RPC methods that other extensions may register.
-    fn build_extensions(config: &InProcessClientConfig) -> Result<BuiltExtensions> {
+    /// Builds the client node's built-in extensions.
+    fn build_extensions(config: &InProcessClientConfig) -> Vec<Box<dyn BaseNodeExtension>> {
         let mut extensions: Vec<Box<dyn BaseNodeExtension>> = Vec::new();
-
-        // TxPool extension (tracing disabled for client)
-        let flashblocks_config = config
-            .builder_flashblocks_url
-            .as_ref()
-            .map(|value| {
-                value
-                    .parse::<Url>()
-                    .map(|url| FlashblocksConfig::new(url, 3))
-                    .map_err(|e| eyre!("Failed to parse flashblocks URL: {}", e))
-            })
-            .transpose()?;
 
         // TxPool RPC extension (management + status APIs)
         let txpool_rpc_config =
@@ -454,7 +435,6 @@ impl InProcessClient {
             tracing_enabled: false,
             tracing_logs_enabled: false,
             transaction_event_node_role: None,
-            flashblocks_config: flashblocks_config.clone(),
         };
         extensions.push(Box::new(TxPoolExtension::new(txpool_config)));
 
@@ -478,7 +458,11 @@ impl InProcessClient {
             )));
         }
 
-        Ok((extensions, flashblocks_config))
+        // Base transaction `eth_getTransactionCount`, `eth_estimateGas` and `eth_call` overrides,
+        // as the standard node installs them. Plain requests pass through to the default handlers.
+        extensions.push(Box::new(TxBaseRpcExtension::from_config(())));
+
+        extensions
     }
 }
 

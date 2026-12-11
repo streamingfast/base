@@ -1,12 +1,13 @@
-#![allow(missing_docs)]
+//! Integration tests for the builder's data-availability limits.
 
 use alloy_provider::Provider;
 use base_builder_core::test_utils::{
     BlockTransactionsExt, ChainDriverExt, TransactionBuilderExt, setup_test_instance,
 };
 
-/// This test ensures that the transaction size limit is respected.
-/// We will set limit to 1 byte and see that the builder will not include any transactions.
+/// This test ensures that the transaction size limit is respected and that a transaction
+/// rejected by it is kept for later blocks. We will set limit to 1 byte and see that the builder
+/// will not include any transactions, then lift the limit and see the same transaction included.
 #[tokio::test]
 async fn tx_size_limit() -> eyre::Result<()> {
     let rbuilder = setup_test_instance().await?;
@@ -24,6 +25,20 @@ async fn tx_size_limit() -> eyre::Result<()> {
 
     // tx should not be included because we set the tx_size_limit to 1
     assert!(!block.includes(unfit_tx.tx_hash()), "transaction should not be included in the block");
+
+    // The tx DA limit is a runtime throttle: once it is lifted, the transaction must still be
+    // in the pool and get included.
+    let call = driver
+        .provider()
+        .raw_request::<(i32, i32), bool>("miner_setMaxDASize".into(), (0, 0))
+        .await?;
+    assert!(call, "miner_setMaxDASize should be executed successfully");
+
+    let block = driver.build_new_block().await?;
+    assert!(
+        block.includes(unfit_tx.tx_hash()),
+        "transaction should be included once the tx DA limit is lifted"
+    );
 
     Ok(())
 }
@@ -74,9 +89,7 @@ async fn block_fill() -> eyre::Result<()> {
 
     let block = driver.build_new_block_with_current_timestamp(None).await?;
 
-    // in flashblocks the DA quota is divided by the number of flashblocks
-    // so we will include only some txs in the block because not all of them
-    // will fit within DA quota / flashblocks count.
+    // Only the transactions that fit within the block DA quota are included.
     assert!(block.includes(fit_tx_1.tx_hash()), "tx 1 should be in block");
     assert!(block.includes(fit_tx_2.tx_hash()), "tx 2 should be in block");
     assert!(block.includes(fit_tx_3.tx_hash()), "tx 3 should be in block");
@@ -148,7 +161,7 @@ async fn da_footprint_fills_to_limit() -> eyre::Result<()> {
         "DA footprint (blob_gas_used={blob_gas}) must not exceed block gas limit ({gas_limit})"
     );
 
-    // Verify the block fills up to the DA footprint limit (flashblocks mode)
+    // Verify the block fills up to the DA footprint limit
     // With more capacity now (no builder tx), more txs can fit
     for (i, tx_hash) in tx_hashes.iter().enumerate().take(9) {
         assert!(block.includes(tx_hash), "tx {i} should be included in the block");

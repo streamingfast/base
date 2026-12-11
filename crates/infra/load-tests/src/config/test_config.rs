@@ -1,12 +1,13 @@
 use std::{fmt, path::Path, time::Duration};
 
+use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
 use alloy_primitives::{Address, U256};
 use alloy_signer_local::PrivateKeySigner;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as SerdeError};
 use url::Url;
 
 use super::{
-    parsing::validate_swap_amounts,
+    parsing::{require_address, validate_swap_amounts},
     precompile::PrecompileTarget,
     real_token::{RealTokenSetupConfig, parse_real_token_setup},
     validity::ValidityConfig,
@@ -16,7 +17,10 @@ use crate::{
     rpc::MAX_BATCH_RPC_SIZE,
     runner::{TxConfig, TxType},
     utils::{BaselineError, Result},
-    workload::RealTokenSetup,
+    workload::{
+        AaBundlePayload, DEFAULT_REVERT_ARB_GAS_LIMIT, MAX_TOKEN_MOVE_TRANSFERS_PER_TX,
+        RealTokenSetup, StoragePayload, UniswapV3Hop,
+    },
 };
 
 /// Configuration for a load test, loadable from YAML.
@@ -37,9 +41,6 @@ pub struct TestConfig {
     /// Optional HTTP JSON-RPC endpoints whose txpools should be cleared before a test.
     #[serde(default)]
     pub txpool_nodes: Vec<Url>,
-    /// Optional legacy builder flashblocks WebSocket endpoint.
-    #[serde(default)]
-    pub flashblocks_ws: Option<Url>,
 
     /// Mnemonic phrase for deriving sender accounts.
     /// If not provided, accounts are generated from seed.
@@ -96,6 +97,12 @@ pub struct TestConfig {
     /// Expected cadence between canonical blocks (for example, "2s" or "200ms").
     #[serde(default = "default_block_time")]
     pub block_time: String,
+
+    /// Optional fixed interval (for example, "20ms") at which to submit `target_gps` worth of gas
+    /// per elapsed time, instead of refilling once per observed block. Arrivals then stay even no
+    /// matter when the builder stops taking transactions for a block. Requires `target_gps`.
+    #[serde(default)]
+    pub steady_submission_interval: Option<String>,
 
     /// Seed for deterministic account generation (used if mnemonic not provided).
     ///
@@ -161,7 +168,6 @@ impl Default for TestConfig {
             ],
             query_rpc: None,
             txpool_nodes: Vec::new(),
-            flashblocks_ws: None,
             mnemonic: None,
             funding_amount: "10000000000000000".to_string(),
             sender_count: 100,
@@ -174,6 +180,7 @@ impl Default for TestConfig {
             measurement_blocks: None,
             target_gps: Some(20_000_000),
             block_time: default_block_time(),
+            steady_submission_interval: None,
             seed: 12345,
             chain_id: None,
             transactions: vec![WeightedTxType { weight: 100, tx_type: TxTypeConfig::Transfer }],
@@ -194,7 +201,6 @@ impl fmt::Debug for TestConfig {
             .field("transaction_submission_rpcs", &self.transaction_submission_rpcs)
             .field("query_rpc", &self.query_rpc)
             .field("txpool_nodes", &self.txpool_nodes)
-            .field("flashblocks_ws", &self.flashblocks_ws)
             .field("mnemonic", &self.mnemonic.as_ref().map(|_| "[REDACTED]"))
             .field("funding_amount", &self.funding_amount)
             .field("sender_count", &self.sender_count)
@@ -207,6 +213,7 @@ impl fmt::Debug for TestConfig {
             .field("measurement_blocks", &self.measurement_blocks)
             .field("target_gps", &self.target_gps)
             .field("block_time", &self.block_time)
+            .field("steady_submission_interval", &self.steady_submission_interval)
             .field("seed", &self.seed)
             .field("chain_id", &self.chain_id)
             .field("transactions", &self.transactions)
@@ -245,12 +252,27 @@ pub enum OsakaTarget {
     ModexpOsaka,
 }
 
+/// How a `uniswap_v3` workload sizes its `token_out → token_in` swaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReverseAmounts {
+    /// Converts the forward amount range into `token_out` units at the pool price read during
+    /// setup, so both directions move equal value and neither balance drains.
+    Auto,
+}
+
 /// Transaction type configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TxTypeConfig {
     /// Simple ETH transfer.
     Transfer,
+
+    /// EIP-8430 EOA self-pay ETH transfer (requires Everest activation).
+    Eip8430Transfer,
+
+    /// Facilitator-paid real USDC EIP-3009 settlement on a mainnet snapshot.
+    X402,
 
     /// ETH transfer with random calldata.
     Calldata {
@@ -268,19 +290,58 @@ pub enum TxTypeConfig {
         contract: Address,
     },
 
-    /// Storage-heavy contract write (requires deployed contract).
+    /// Storage-heavy contract write.
     Storage {
-        /// Storage-writer contract address.
-        contract: Address,
+        /// Storage-writer contract address. Default: `StorageFiller`, deployed during setup
+        /// through the CREATE2 deployment proxy when missing.
+        #[serde(default)]
+        contract: Option<Address>,
         /// Number of storage slots to write per transaction.
         #[serde(default = "default_storage_slots_per_tx")]
         slots_per_tx: u32,
+        /// Mean fraction of written slots that are fresh (0.0..=1.0); the rest overwrite
+        /// slots written earlier. Values below 1.0 call `writeStorage` instead of `fillStorage`;
+        /// overwrites pick from the contract's earlier `writeStorage` fresh slots, so they spread
+        /// across the trie only once enough fresh slots exist (0.0 alone never adds any).
+        #[serde(default = "default_storage_new_slot_ratio")]
+        new_slot_ratio: f64,
     },
 
     /// Deterministic `DoubleCounter` `increment()` call.
     DoubleCounter {
         /// `DoubleCounter` contract address.
         contract: Address,
+    },
+
+    /// Batched `real_token_setup` pair-token transfers through Disperse.
+    TokenMove {
+        /// Number of token transfers per transaction.
+        #[serde(default = "default_token_move_transfers_per_tx")]
+        transfers_per_tx: u32,
+    },
+
+    /// ERC-4337 `handleOps` stand-in; setup deploys the bundle contract. The resulting gas limit
+    /// (`40_000 + 60_000 * ops_per_bundle + 40 * padding_bytes`) must fit the EIP-7825 per-tx
+    /// cap of 2^24 gas.
+    AaBundle {
+        /// Signed ops per bundle transaction.
+        #[serde(default = "default_aa_ops_per_bundle")]
+        ops_per_bundle: u32,
+        /// Random calldata bytes appended to each bundle.
+        #[serde(default)]
+        padding_bytes: u32,
+    },
+
+    /// Call to `contract` with a selector no test contract implements, so it reverts at
+    /// dispatch after ~21-25k gas while reserving `gas_limit`. Models a searcher reverting arb whose
+    /// opportunity is gone; pair it with `validity.priority_lead_payload` for the gas-limit
+    /// billing demo.
+    RevertArb {
+        /// Contract whose selector dispatch rejects the call (for example `DoubleCounter`).
+        contract: Address,
+        /// Declared gas limit carried by every reverting arb.
+        #[serde(default = "default_revert_arb_gas_limit")]
+        gas_limit: u64,
     },
 
     /// Precompile call.
@@ -300,6 +361,9 @@ pub enum TxTypeConfig {
     },
     /// Uniswap V3 style swap.
     UniswapV3 {
+        /// Batch an exact approval and swap in a native EIP-8430 envelope.
+        #[serde(default)]
+        native: bool,
         /// Router contract address.
         ///
         /// Required unless a harness flow auto-wires swap addresses.
@@ -330,6 +394,12 @@ pub enum TxTypeConfig {
         /// Maximum amount when swapping `token_out` to `token_in`.
         #[serde(default)]
         reverse_max_amount: Option<U256>,
+        /// Derives the reverse range from the pool price; excludes the explicit reverse amounts.
+        #[serde(default)]
+        reverse_amounts: Option<ReverseAmounts>,
+        /// Intermediate tokens for a multi-hop `exactInput` route; `fee` is the last pool's fee.
+        #[serde(default)]
+        via: Vec<UniswapV3Hop>,
     },
     /// B-20 precompile token transfer. Each sender creates and transfers its own token, created
     /// per run during setup.
@@ -368,6 +438,9 @@ pub enum TxTypeConfig {
         #[serde(default)]
         reverse_max_amount: Option<U256>,
     },
+
+    /// Uniswap V3 position-manager operations on a real pool (requires `real_token_setup`).
+    UniswapV3Liquidity(crate::workload::UniswapV3LiquidityPayload),
 }
 
 const fn default_calldata_size() -> usize {
@@ -386,10 +459,62 @@ const fn default_storage_slots_per_tx() -> u32 {
     10
 }
 
+const fn default_storage_new_slot_ratio() -> f64 {
+    1.0
+}
+
+const fn default_aa_ops_per_bundle() -> u32 {
+    12
+}
+
+impl TxTypeConfig {
+    /// Returns true when the payload only works after [`Payload::prepare`] ran for it
+    /// (deployments, token acquisition, run salts, signed-op contexts), so it cannot be used
+    /// where preparation is skipped.
+    ///
+    /// [`Payload::prepare`]: crate::workload::Payload::prepare
+    pub const fn requires_chain_preparation(&self) -> bool {
+        match self {
+            Self::X402
+            | Self::TokenMove { .. }
+            | Self::AaBundle { .. }
+            | Self::UniswapV3 { .. }
+            | Self::B20
+            | Self::AerodromeCl { .. }
+            | Self::UniswapV3Liquidity(_) => true,
+            Self::Storage { contract, .. } => contract.is_none(),
+            Self::Transfer
+            | Self::Eip8430Transfer
+            | Self::Calldata { .. }
+            | Self::Erc20 { .. }
+            | Self::DoubleCounter { .. }
+            | Self::RevertArb { .. }
+            | Self::Precompile { .. }
+            | Self::Osaka { .. } => false,
+        }
+    }
+}
+
+const fn default_revert_arb_gas_limit() -> u64 {
+    DEFAULT_REVERT_ARB_GAS_LIMIT
+}
+
+/// Lower bound on a revert arb's declared gas limit, below which the pool rejects it outright:
+/// the EIP-7623 calldata floor for a four-byte selector (`21_000 + 10 * 4 bytes * 4 tokens`),
+/// which exceeds the 21,064 intrinsic cost of the same call. A limit this low runs out of gas
+/// before the selector dispatch; it is still billed in full, but set `gas_limit` well above it
+/// (the default is 2,000,000) so the arb reverts at dispatch as the demo describes.
+const MIN_REVERT_ARB_GAS_LIMIT: u64 = 21_160;
+
 /// Upper bound on `slots_per_tx` so the payload's gas limit
 /// (`slots_per_tx * 23_000 + 30_000`) stays under the ~30M per-tx block cap.
 /// Target RPCs may enforce a lower per-tx ceiling; tune `slots_per_tx` to fit.
 const MAX_STORAGE_SLOTS_PER_TX: u32 = 1_300;
+
+/// About 332k gas per tx with real USDC on a Base mainnet fork.
+const fn default_token_move_transfers_per_tx() -> u32 {
+    25
+}
 
 fn default_swap_min_amount() -> U256 {
     U256::from(1_000_000_000_000_000u64)
@@ -477,10 +602,6 @@ impl TestConfig {
             Self::validate_http_url(url, "txpool_nodes")?;
         }
 
-        if let Some(flashblocks_ws) = &self.flashblocks_ws {
-            Self::validate_ws_url(flashblocks_ws, "flashblocks_ws")?;
-        }
-
         if !(0.0..=1.0).contains(&self.fresh_recipient_ratio) {
             return Err(BaselineError::Config(
                 "fresh_recipient_ratio must be between 0.0 and 1.0".into(),
@@ -488,6 +609,16 @@ impl TestConfig {
         }
         if self.parse_block_time()?.is_zero() {
             return Err(BaselineError::Config("block_time must be > 0".into()));
+        }
+        if let Some(interval) = self.parse_steady_submission_interval()? {
+            if interval.is_zero() {
+                return Err(BaselineError::Config("steady_submission_interval must be > 0".into()));
+            }
+            if self.target_gps.is_none() {
+                return Err(BaselineError::Config(
+                    "steady_submission_interval requires target_gps".into(),
+                ));
+            }
         }
 
         self.validity.validate()?;
@@ -517,21 +648,6 @@ impl TestConfig {
         }
     }
 
-    fn validate_ws_url(url: &Url, field_name: &str) -> Result<()> {
-        match url.scheme() {
-            "ws" | "wss" => Ok(()),
-            "http" => Err(BaselineError::Config(format!(
-                "{field_name} uses 'http://' scheme but requires 'ws://' for WebSocket connections"
-            ))),
-            "https" => Err(BaselineError::Config(format!(
-                "{field_name} uses 'https://' scheme but requires 'wss://' for secure WebSocket connections"
-            ))),
-            scheme => Err(BaselineError::Config(format!(
-                "{field_name} has invalid scheme '{scheme}', expected 'ws://' or 'wss://'"
-            ))),
-        }
-    }
-
     /// Returns the funder key from the `FUNDER_KEY` environment variable.
     pub fn funder_key() -> Result<PrivateKeySigner> {
         Self::resolve_funder_key(None)
@@ -552,13 +668,6 @@ impl TestConfig {
         })
     }
 
-    /// Returns the checksummed funder address string, if the key resolves successfully.
-    ///
-    /// Checks the override first, then falls back to `FUNDER_KEY` env var.
-    pub fn funder_key_address(override_key: Option<&str>) -> Option<String> {
-        Self::resolve_funder_key(override_key).ok().map(|s| s.address().to_string())
-    }
-
     /// Parses the duration string into a Duration.
     pub fn parse_duration(&self) -> Result<Option<Duration>> {
         self.duration
@@ -575,6 +684,20 @@ impl TestConfig {
         humantime::parse_duration(self.block_time.trim()).map_err(|e| {
             BaselineError::Config(format!("invalid block_time '{}': {e}", self.block_time))
         })
+    }
+
+    /// Parses the optional fixed submission interval.
+    pub fn parse_steady_submission_interval(&self) -> Result<Option<Duration>> {
+        self.steady_submission_interval
+            .as_deref()
+            .map(|interval| {
+                humantime::parse_duration(interval.trim()).map_err(|e| {
+                    BaselineError::Config(format!(
+                        "invalid steady_submission_interval '{interval}': {e}"
+                    ))
+                })
+            })
+            .transpose()
     }
 
     /// Parses the funding amount string into a U256.
@@ -623,6 +746,7 @@ impl TestConfig {
             measurement_blocks: self.measurement_blocks,
             target_gps: self.target_gps,
             block_time: self.block_time.clone(),
+            steady_submission_interval: self.steady_submission_interval.clone(),
             seed: self.seed,
             chain_id: self.chain_id,
             transactions: serde_json::to_value(&self.transactions)
@@ -675,6 +799,7 @@ impl TestConfig {
 
         let duration = self.parse_duration()?;
         let block_time = self.parse_block_time()?;
+        let steady_submission_interval = self.parse_steady_submission_interval()?;
 
         let transactions = if self.transactions.is_empty() {
             vec![TxConfig { weight: 100, tx_type: TxType::Transfer }]
@@ -695,6 +820,7 @@ impl TestConfig {
             target_gps: self.target_gps,
             block_gas_limit: None,
             block_time,
+            steady_submission_interval,
             separate_setup: None,
             duration,
             measurement_blocks: self.measurement_blocks,
@@ -705,7 +831,6 @@ impl TestConfig {
                 .map(|max| max as usize),
             batch_size: self.batch_size as usize,
             max_gas_price: crate::runner::DEFAULT_MAX_GAS_PRICE,
-            flashblocks_ws: self.flashblocks_ws.clone(),
             canonical_heads_ws: None,
             fresh_recipient_ratio: self.fresh_recipient_ratio,
             validity_ratio: self.validity.ratio,
@@ -714,26 +839,95 @@ impl TestConfig {
             validity_priority_lead_ratio: self.validity.priority_lead_ratio,
             validity_priority_lead_multiplier: self.validity.priority_lead_multiplier,
             validity_priority_fee_divisor: self.validity.priority_fee_divisor,
+            validity_priority_lead_payload: self
+                .validity
+                .priority_lead_payload
+                .as_ref()
+                .map(|payload| self.convert_tx_type_config(payload))
+                .transpose()?,
         })
     }
 
     fn convert_tx_type(&self, weighted: &WeightedTxType) -> Result<TxConfig> {
-        let tx_type = match &weighted.tx_type {
+        Ok(TxConfig {
+            weight: weighted.weight,
+            tx_type: self.convert_tx_type_config(&weighted.tx_type)?,
+        })
+    }
+
+    fn convert_tx_type_config(&self, tx_type: &TxTypeConfig) -> Result<TxType> {
+        let tx_type = match tx_type {
             TxTypeConfig::Transfer => TxType::Transfer,
+            TxTypeConfig::Eip8430Transfer => TxType::Eip8430Transfer,
+            TxTypeConfig::X402 => {
+                if !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled) {
+                    return Err(BaselineError::Config(
+                        "x402 requires enabled real_token_setup".into(),
+                    ));
+                }
+                TxType::X402 { context: Default::default() }
+            }
             TxTypeConfig::Calldata { max_size, repeat_count } => {
                 TxType::Calldata { max_size: *max_size, repeat_count: *repeat_count }
             }
             TxTypeConfig::Erc20 { contract } => TxType::Erc20 { contract: *contract },
-            TxTypeConfig::Storage { contract, slots_per_tx } => {
+            TxTypeConfig::Storage { contract, slots_per_tx, new_slot_ratio } => {
                 if !(1..=MAX_STORAGE_SLOTS_PER_TX).contains(slots_per_tx) {
                     return Err(BaselineError::Config(format!(
                         "storage slots_per_tx must be 1..={MAX_STORAGE_SLOTS_PER_TX}"
                     )));
                 }
-                TxType::Storage { contract: *contract, slots_per_tx: *slots_per_tx }
+                if !(0.0..=1.0).contains(new_slot_ratio) {
+                    return Err(BaselineError::Config(
+                        "storage new_slot_ratio must be between 0.0 and 1.0".into(),
+                    ));
+                }
+                TxType::Storage {
+                    contract: contract.unwrap_or_else(StoragePayload::default_contract),
+                    slots_per_tx: *slots_per_tx,
+                    new_slot_ratio: *new_slot_ratio,
+                }
             }
             TxTypeConfig::DoubleCounter { contract } => {
                 TxType::DoubleCounter { contract: *contract }
+            }
+            TxTypeConfig::TokenMove { transfers_per_tx } => {
+                if !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled) {
+                    return Err(BaselineError::Config(
+                        "token_move requires enabled real_token_setup".into(),
+                    ));
+                }
+                if !(1..=MAX_TOKEN_MOVE_TRANSFERS_PER_TX).contains(transfers_per_tx) {
+                    return Err(BaselineError::Config(format!(
+                        "token_move transfers_per_tx must be 1..={MAX_TOKEN_MOVE_TRANSFERS_PER_TX}"
+                    )));
+                }
+                TxType::TokenMove {
+                    transfers_per_tx: *transfers_per_tx,
+                    context: Default::default(),
+                }
+            }
+            TxTypeConfig::AaBundle { ops_per_bundle, padding_bytes } => {
+                if *ops_per_bundle == 0 {
+                    return Err(BaselineError::Config(
+                        "aa_bundle ops_per_bundle must be > 0".into(),
+                    ));
+                }
+                let gas_limit = AaBundlePayload::gas_limit(*ops_per_bundle, *padding_bytes);
+                if gas_limit > MAX_TX_GAS_LIMIT_OSAKA {
+                    return Err(BaselineError::Config(format!(
+                        "aa_bundle ops_per_bundle {ops_per_bundle} with padding_bytes {padding_bytes} needs a {gas_limit} gas limit, above the {MAX_TX_GAS_LIMIT_OSAKA} per-tx cap"
+                    )));
+                }
+                TxType::AaBundle { ops_per_bundle: *ops_per_bundle, padding_bytes: *padding_bytes }
+            }
+            TxTypeConfig::RevertArb { contract, gas_limit } => {
+                if !(MIN_REVERT_ARB_GAS_LIMIT..=MAX_TX_GAS_LIMIT_OSAKA).contains(gas_limit) {
+                    return Err(BaselineError::Config(format!(
+                        "revert_arb gas_limit must be within {MIN_REVERT_ARB_GAS_LIMIT}..={MAX_TX_GAS_LIMIT_OSAKA} (the EIP-7623 floor and the EIP-7825 per-tx cap)"
+                    )));
+                }
+                TxType::RevertArb { contract: *contract, gas_limit: *gas_limit }
             }
             TxTypeConfig::Precompile { target, iterations } => {
                 let looper_contract = if *iterations > 1 {
@@ -755,6 +949,7 @@ impl TestConfig {
             TxTypeConfig::B20 => TxType::B20,
             TxTypeConfig::Osaka { target } => TxType::Osaka { target: target.clone() },
             TxTypeConfig::UniswapV3 {
+                native,
                 router,
                 token_in,
                 token_out,
@@ -763,14 +958,31 @@ impl TestConfig {
                 max_amount,
                 reverse_min_amount,
                 reverse_max_amount,
+                reverse_amounts,
+                via,
             } => {
                 let max_u24: u32 = (1 << 24) - 1;
-                if *fee > max_u24 {
-                    return Err(BaselineError::Config(format!(
-                        "uniswap_v3 fee {fee} exceeds u24 max ({max_u24})"
-                    )));
+                for fee in via.iter().map(|hop| &hop.fee).chain([fee]) {
+                    if *fee > max_u24 {
+                        return Err(BaselineError::Config(format!(
+                            "uniswap_v3 fee {fee} exceeds u24 max ({max_u24})"
+                        )));
+                    }
+                }
+                if *native && !via.is_empty() {
+                    return Err(BaselineError::Config(
+                        "uniswap_v3 via cannot be combined with native".into(),
+                    ));
                 }
                 validate_swap_amounts(*min_amount, *max_amount, "uniswap_v3")?;
+                let derive_reverse_amounts = reverse_amounts.is_some();
+                if derive_reverse_amounts
+                    && (reverse_min_amount.is_some() || reverse_max_amount.is_some())
+                {
+                    return Err(BaselineError::Config(
+                        "uniswap_v3 reverse_amounts: auto cannot be combined with reverse_min_amount or reverse_max_amount".into(),
+                    ));
+                }
                 let reverse_min_amount = reverse_min_amount.unwrap_or(*min_amount);
                 let reverse_max_amount = reverse_max_amount.unwrap_or(*max_amount);
                 validate_swap_amounts(
@@ -778,25 +990,11 @@ impl TestConfig {
                     reverse_max_amount,
                     "uniswap_v3 reverse",
                 )?;
-                let router = router.ok_or_else(|| {
-                    BaselineError::Config(
-                        "uniswap_v3 router is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                            .into(),
-                    )
-                })?;
-                let token_in = token_in.ok_or_else(|| {
-                    BaselineError::Config(
-                        "uniswap_v3 token_in is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                            .into(),
-                    )
-                })?;
-                let token_out = token_out.ok_or_else(|| {
-                    BaselineError::Config(
-                        "uniswap_v3 token_out is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                            .into(),
-                    )
-                })?;
+                let router = require_address(*router, "uniswap_v3 router")?;
+                let token_in = require_address(*token_in, "uniswap_v3 token_in")?;
+                let token_out = require_address(*token_out, "uniswap_v3 token_out")?;
                 TxType::UniswapV3 {
+                    native: *native,
                     router,
                     token_in,
                     token_out,
@@ -805,6 +1003,8 @@ impl TestConfig {
                     max_amount: *max_amount,
                     reverse_min_amount,
                     reverse_max_amount,
+                    derive_reverse_amounts,
+                    via: via.clone(),
                 }
             }
             TxTypeConfig::AerodromeCl {
@@ -830,24 +1030,9 @@ impl TestConfig {
                         "aerodrome_cl tick_spacing {tick_spacing} exceeds i24 range"
                     )));
                 }
-                let router = router.ok_or_else(|| {
-                    BaselineError::Config(
-                        "aerodrome_cl router is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                            .into(),
-                    )
-                })?;
-                let token_in = token_in.ok_or_else(|| {
-                    BaselineError::Config(
-                        "aerodrome_cl token_in is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                            .into(),
-                    )
-                })?;
-                let token_out = token_out.ok_or_else(|| {
-                    BaselineError::Config(
-                        "aerodrome_cl token_out is required (set deploy_devnet_swap_harness for fresh-devnet auto-deploy)"
-                            .into(),
-                    )
-                })?;
+                let router = require_address(*router, "aerodrome_cl router")?;
+                let token_in = require_address(*token_in, "aerodrome_cl token_in")?;
+                let token_out = require_address(*token_out, "aerodrome_cl token_out")?;
                 TxType::AerodromeCl {
                     router,
                     token_in,
@@ -859,8 +1044,17 @@ impl TestConfig {
                     reverse_max_amount,
                 }
             }
+            TxTypeConfig::UniswapV3Liquidity(payload) => {
+                if !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled) {
+                    return Err(BaselineError::Config(
+                        "uniswap_v3_liquidity requires enabled real_token_setup".into(),
+                    ));
+                }
+                payload.validate()?;
+                TxType::UniswapV3Liquidity(payload.clone())
+            }
         };
-        Ok(TxConfig { weight: weighted.weight, tx_type })
+        Ok(tx_type)
     }
 }
 
@@ -898,7 +1092,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::address;
+
     use super::*;
+
+    /// Minimal valid config with the primary RPC set, plus `extra`.
+    fn config_yaml(extra: &str) -> String {
+        format!("transaction_submission_rpcs: http://localhost:8545\n{extra}")
+    }
 
     #[test]
     fn denim_profile_preserves_gas_per_second() {
@@ -914,17 +1115,13 @@ mod tests {
             serde_json::to_value(&baseline.transactions).unwrap()
         );
         assert_eq!(load.target_gps.unwrap() as f64 * load.block_time.as_secs_f64(), 4_000_000.0);
-        assert!(load.flashblocks_ws.is_none());
         assert!(load.txpool_nodes.is_empty());
     }
 
     #[test]
     fn parse_minimal_config() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+        let yaml = config_yaml("");
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.primary_submission_rpc().unwrap().host_str(), Some("localhost"));
         assert_eq!(config.sender_count, 100);
         assert!(config.mnemonic.is_none());
@@ -946,12 +1143,42 @@ block_time: 0s
     }
 
     #[test]
+    fn parses_steady_submission_interval() {
+        let yaml = r#"
+transaction_submission_rpcs: http://localhost:8545
+target_gps: 400000000
+block_time: 200ms
+steady_submission_interval: 20ms
+"#;
+
+        let config = TestConfig::from_yaml(yaml).unwrap();
+
+        assert_eq!(
+            config.to_load_config(Some(8453)).unwrap().steady_submission_interval,
+            Some(Duration::from_millis(20))
+        );
+        assert_eq!(config.to_summary().steady_submission_interval.as_deref(), Some("20ms"));
+    }
+
+    #[test]
+    fn rejects_steady_submission_without_target_rate() {
+        let yaml = r#"
+transaction_submission_rpcs: http://localhost:8545
+target_gps: null
+steady_submission_interval: 20ms
+"#;
+
+        let error = TestConfig::from_yaml(yaml).unwrap_err();
+
+        assert!(error.to_string().contains("steady_submission_interval requires target_gps"));
+    }
+
+    #[test]
     fn parse_sharded_submission_rpcs() {
         let yaml = r#"
 transaction_submission_rpcs:
   - http://localhost:7545
   - http://localhost:7546
-flashblocks_ws: ws://localhost:7111
 "#;
         let config = TestConfig::from_yaml(yaml).unwrap();
         let load_config = config.to_load_config(Some(1337)).unwrap();
@@ -967,7 +1194,6 @@ transaction_submission_rpcs: http://localhost:8545
 txpool_nodes:
   - http://localhost:7545
   - http://localhost:10545
-flashblocks_ws: ws://localhost:7111
 "#;
         let config = TestConfig::from_yaml(yaml).unwrap();
         let load_config = config.to_load_config(Some(1337)).unwrap();
@@ -980,7 +1206,6 @@ flashblocks_ws: ws://localhost:7111
     fn parse_full_config() {
         let yaml = r#"
 transaction_submission_rpcs: https://sepolia.base.org
-flashblocks_ws: wss://sepolia.flashblocks.base.org/ws
 mnemonic: "test test test test test test test test test test test junk"
 funding_amount: "500000000000000000"
 sender_count: 20
@@ -1010,17 +1235,16 @@ transactions:
 
     #[test]
     fn parse_duration_formats() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 duration: "30s"
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.parse_duration().unwrap().unwrap(), Duration::from_secs(30));
 
         let yaml2 = r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 duration: "1h 30m"
 "#;
         let config2 = TestConfig::from_yaml(yaml2).unwrap();
@@ -1051,9 +1275,8 @@ measurement_blocks: 0
 
     #[test]
     fn parse_precompile_targets() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 funder_key: "0x1234"
 transactions:
   - weight: 10
@@ -1069,8 +1292,9 @@ transactions:
   - weight: 10
     type: precompile
     target: ecrecover
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.transactions.len(), 4);
 
         match &config.transactions[0].tx_type {
@@ -1108,9 +1332,8 @@ transactions:
 
     #[test]
     fn parse_precompile_with_iterations() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 funder_key: "0x1234"
 looper_contract: "0x1234567890123456789012345678901234567890"
 transactions:
@@ -1118,8 +1341,9 @@ transactions:
     type: precompile
     target: sha256
     iterations: 50
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.transactions.len(), 1);
 
         match &config.transactions[0].tx_type {
@@ -1135,22 +1359,23 @@ transactions:
 
     #[test]
     fn parse_storage_config() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 transactions:
   - weight: 100
     type: storage
     contract: "0x1234567890123456789012345678901234567890"
     slots_per_tx: 25
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+    new_slot_ratio: 0.25
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.transactions.len(), 1);
         match &config.transactions[0].tx_type {
-            TxTypeConfig::Storage { contract, slots_per_tx } => {
+            TxTypeConfig::Storage { contract, slots_per_tx, .. } => {
                 assert_eq!(
                     *contract,
-                    "0x1234567890123456789012345678901234567890".parse::<Address>().unwrap()
+                    Some("0x1234567890123456789012345678901234567890".parse::<Address>().unwrap())
                 );
                 assert_eq!(*slots_per_tx, 25);
             }
@@ -1160,13 +1385,14 @@ transactions:
         let load_config = config.to_load_config(Some(1337)).unwrap();
         assert_eq!(load_config.transactions.len(), 1);
         match &load_config.transactions[0].tx_type {
-            TxType::Storage { contract, slots_per_tx } => {
+            TxType::Storage { contract, slots_per_tx, new_slot_ratio } => {
                 assert_eq!(
                     *contract,
                     "0x1234567890123456789012345678901234567890".parse::<Address>().unwrap(),
                     "storage contract address must round-trip through conversion"
                 );
                 assert_eq!(*slots_per_tx, 25, "slots_per_tx must be preserved");
+                assert_eq!(*new_slot_ratio, 0.25, "new_slot_ratio must be preserved");
             }
             _ => panic!("expected TxType::Storage after conversion"),
         }
@@ -1174,20 +1400,67 @@ transactions:
 
     #[test]
     fn parse_storage_config_defaults_slots_per_tx() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
+transactions:
+  - weight: 100
+    type: storage
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
+        match &config.transactions[0].tx_type {
+            TxTypeConfig::Storage { slots_per_tx, new_slot_ratio, .. } => {
+                assert_eq!(*slots_per_tx, 10, "slots_per_tx must default to 10");
+                assert_eq!(*new_slot_ratio, 1.0, "new_slot_ratio must default to 1.0");
+            }
+            _ => panic!("expected Storage"),
+        }
+        match &config.to_load_config(Some(1337)).unwrap().transactions[0].tx_type {
+            TxType::Storage { contract, .. } => {
+                assert_eq!(*contract, StoragePayload::default_contract());
+            }
+            _ => panic!("expected TxType::Storage"),
+        }
+    }
+
+    #[test]
+    fn storage_config_rejects_new_slot_ratio_above_one() {
+        let yaml = config_yaml(
+            r#"
 transactions:
   - weight: 100
     type: storage
     contract: "0x1234567890123456789012345678901234567890"
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
-        match &config.transactions[0].tx_type {
-            TxTypeConfig::Storage { slots_per_tx, .. } => {
-                assert_eq!(*slots_per_tx, 10, "slots_per_tx must default to 10");
-            }
-            _ => panic!("expected Storage"),
+    new_slot_ratio: 1.5
+"#,
+        );
+        let err = TestConfig::from_yaml(&yaml).unwrap().to_load_config(Some(1337)).unwrap_err();
+        assert!(err.to_string().contains("new_slot_ratio must be between 0.0 and 1.0"), "{err}");
+    }
+
+    #[test]
+    fn aa_bundle_config_defaults_and_bounds() {
+        let parse = |fields: &str| {
+            TestConfig::from_yaml(&config_yaml(&format!(
+                "transactions:\n  - weight: 100\n    type: aa_bundle\n{fields}"
+            )))
+            .unwrap()
+            .to_load_config(Some(1337))
+        };
+        let load_config = parse("").unwrap();
+        assert!(matches!(
+            load_config.transactions[0].tx_type,
+            TxType::AaBundle { ops_per_bundle: 12, padding_bytes: 0 }
+        ));
+        assert!(parse("    ops_per_bundle: 0\n").is_err());
+        // 40k + 60k * 278 = 16,720,000 and 40k + 60k + 40 * 416,930 = 16,777,200 fit 2^24.
+        assert!(parse("    ops_per_bundle: 278\n").is_ok());
+        assert!(parse("    ops_per_bundle: 1\n    padding_bytes: 416930\n").is_ok());
+        for fields in
+            ["    ops_per_bundle: 279\n", "    ops_per_bundle: 1\n    padding_bytes: 416931\n"]
+        {
+            let err = parse(fields).unwrap_err().to_string();
+            assert!(err.contains("padding_bytes") && err.contains("per-tx cap"), "{err}");
         }
     }
 
@@ -1204,7 +1477,6 @@ transactions:
             let yaml = format!(
                 r#"
 transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
 transactions:
   - weight: 100
     type: storage
@@ -1240,17 +1512,17 @@ transactions:
 
     #[test]
     fn storage_config_rejects_invalid_contract_address() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 transactions:
   - weight: 100
     type: storage
     contract: "not_an_address"
     slots_per_tx: 5
-"#;
+"#,
+        );
         // An invalid address is now rejected eagerly by serde at deserialize time.
-        let err = TestConfig::from_yaml(yaml).unwrap_err();
+        let err = TestConfig::from_yaml(&yaml).unwrap_err();
         assert!(
             err.to_string().contains("failed to parse YAML"),
             "expected eager deserialize error for invalid address, got: {err}"
@@ -1258,22 +1530,10 @@ transactions:
     }
 
     #[test]
-    fn rejects_http_scheme_for_flashblocks_ws() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: http://localhost:7111
-"#;
-        let err = TestConfig::from_yaml(yaml).unwrap_err();
-        assert!(err.to_string().contains("flashblocks_ws"));
-        assert!(err.to_string().contains("ws://"));
-    }
-
-    #[test]
     fn query_rpc_accepts_http() {
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
 query_rpc: http://localhost:8546
-flashblocks_ws: ws://localhost:7111
 "#;
         let config = TestConfig::from_yaml(yaml).unwrap();
         assert_eq!(config.query_rpc.as_ref().unwrap().scheme(), "http");
@@ -1281,23 +1541,20 @@ flashblocks_ws: ws://localhost:7111
 
     #[test]
     fn fresh_recipient_ratio_defaults_to_zero() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+        let yaml = config_yaml("");
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.fresh_recipient_ratio, 0.0);
         assert_eq!(config.to_load_config(Some(1337)).unwrap().fresh_recipient_ratio, 0.0);
     }
 
     #[test]
     fn fresh_recipient_ratio_explicit_one_round_trips() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 fresh_recipient_ratio: 1.0
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.fresh_recipient_ratio, 1.0);
         assert_eq!(config.to_load_config(Some(1337)).unwrap().fresh_recipient_ratio, 1.0);
         assert_eq!(config.to_summary().fresh_recipient_ratio, 1.0);
@@ -1305,24 +1562,24 @@ fresh_recipient_ratio: 1.0
 
     #[test]
     fn fresh_recipient_ratio_explicit_half_round_trips() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 fresh_recipient_ratio: 0.5
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.fresh_recipient_ratio, 0.5);
         assert_eq!(config.to_load_config(Some(1337)).unwrap().fresh_recipient_ratio, 0.5);
     }
 
     #[test]
     fn fresh_recipient_ratio_rejects_values_above_one() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 fresh_recipient_ratio: 1.1
-"#;
-        let err = TestConfig::from_yaml(yaml).unwrap_err();
+"#,
+        );
+        let err = TestConfig::from_yaml(&yaml).unwrap_err();
         assert!(err.to_string().contains("fresh_recipient_ratio"));
     }
 
@@ -1331,7 +1588,6 @@ fresh_recipient_ratio: 1.1
         let yaml = r#"
 transaction_submission_rpcs: http://localhost:8545
 query_rpc: wss://localhost:8546
-flashblocks_ws: wss://localhost:7111
 "#;
         let err = TestConfig::from_yaml(yaml).unwrap_err();
         assert!(err.to_string().contains("query_rpc"));
@@ -1344,7 +1600,6 @@ flashblocks_ws: wss://localhost:7111
 transaction_submission_rpcs: http://localhost:8545
 txpool_nodes:
   - ws://localhost:7546
-flashblocks_ws: ws://localhost:7111
 "#;
         let err = TestConfig::from_yaml(yaml).unwrap_err();
         assert!(err.to_string().contains("txpool_nodes"));
@@ -1352,49 +1607,9 @@ flashblocks_ws: ws://localhost:7111
     }
 
     #[test]
-    fn flashblocks_ws_accepts_wss() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: wss://localhost:7111
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
-        assert_eq!(config.flashblocks_ws.as_ref().unwrap().scheme(), "wss");
-    }
-
-    #[test]
-    fn flashblocks_ws_is_optional() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
-        assert!(config.flashblocks_ws.is_none());
-        assert!(config.to_load_config(Some(1337)).unwrap().flashblocks_ws.is_none());
-    }
-
-    #[test]
-    fn flashblocks_ws_is_preserved_for_runtime() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
-
-        assert_eq!(
-            config
-                .to_load_config(Some(1337))
-                .unwrap()
-                .flashblocks_ws
-                .as_ref()
-                .map(url::Url::as_str),
-            Some("ws://localhost:7111/")
-        );
-    }
-
-    #[test]
     fn parse_uniswap_v3_config() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 transactions:
   - weight: 10
     type: uniswap_v3
@@ -1402,8 +1617,9 @@ transactions:
     token_in: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
     token_out: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
     fee: 500
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.transactions.len(), 1);
         match &config.transactions[0].tx_type {
             TxTypeConfig::UniswapV3 { fee, .. } => {
@@ -1413,13 +1629,76 @@ transactions:
         }
     }
 
+    fn uniswap_v3_reverse(reverse: &str) -> Result<TxType> {
+        let yaml = config_yaml(&format!(
+            r#"
+transactions:
+  - weight: 10
+    type: uniswap_v3
+    router: "0x1010101010101010101010101010101010101010"
+    token_in: "0x1111111111111111111111111111111111111111"
+    token_out: "0x2222222222222222222222222222222222222222"
+    min_amount: "10000000000000"
+    max_amount: "100000000000000"
+{reverse}"#
+        ));
+        let load = TestConfig::from_yaml(&yaml).unwrap().to_load_config(Some(1337))?;
+        Ok(load.transactions[0].tx_type.clone())
+    }
+
+    #[test]
+    fn uniswap_v3_reverse_amounts_auto_defers_reverse_range_to_setup() {
+        let tx = uniswap_v3_reverse("    reverse_amounts: auto\n").unwrap();
+        assert!(matches!(tx, TxType::UniswapV3 { derive_reverse_amounts: true, .. }));
+    }
+
+    #[test]
+    fn uniswap_v3_reverse_amounts_auto_rejects_explicit_reverse_amounts() {
+        for explicit in ["reverse_min_amount: \"10000\"", "reverse_max_amount: \"100000\""] {
+            let err = uniswap_v3_reverse(&format!("    reverse_amounts: auto\n    {explicit}\n"))
+                .unwrap_err();
+            assert!(err.to_string().contains("cannot be combined"), "{explicit}: {err}");
+        }
+    }
+
+    #[test]
+    fn uniswap_v3_explicit_reverse_amounts_are_kept() {
+        let tx = uniswap_v3_reverse(
+            "    reverse_min_amount: \"10000\"\n    reverse_max_amount: \"100000\"\n",
+        )
+        .unwrap();
+        let TxType::UniswapV3 {
+            reverse_min_amount,
+            reverse_max_amount,
+            derive_reverse_amounts,
+            ..
+        } = tx
+        else {
+            panic!("expected UniswapV3");
+        };
+        assert_eq!(reverse_min_amount, U256::from(10_000));
+        assert_eq!(reverse_max_amount, U256::from(100_000));
+        assert!(!derive_reverse_amounts);
+    }
+
+    #[test]
+    fn uniswap_v3_via_parses_and_validates_hops() {
+        let hop = "    via:\n      - token: \"0x3333333333333333333333333333333333333333\"\n        fee: 500\n";
+        let TxType::UniswapV3 { via, .. } = uniswap_v3_reverse(hop).unwrap() else {
+            panic!("expected UniswapV3");
+        };
+        assert_eq!(via, vec![UniswapV3Hop { token: Address::repeat_byte(0x33), fee: 500 }]);
+
+        let err = uniswap_v3_reverse(&hop.replace("fee: 500", "fee: 16777216")).unwrap_err();
+        assert!(err.to_string().contains("exceeds u24 max"), "{err}");
+        let err = uniswap_v3_reverse(&format!("{hop}    native: true\n")).unwrap_err();
+        assert!(err.to_string().contains("via cannot be combined with native"), "{err}");
+    }
+
     #[test]
     fn validity_defaults_to_disabled() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+        let yaml = config_yaml("");
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.validity.ratio, 0.0);
         let load_config = config.to_load_config(Some(1337)).unwrap();
         assert_eq!(load_config.validity_ratio, 0.0);
@@ -1429,9 +1708,8 @@ flashblocks_ws: ws://localhost:7111
 
     #[test]
     fn validity_config_round_trips_predicates() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 validity:
   ratio: 0.25
   predicates:
@@ -1447,8 +1725,9 @@ validity:
         key: sender
       op: ">="
       value: "0x0"
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.validity.ratio, 0.25);
         assert_eq!(config.validity.predicates.len(), 2);
 
@@ -1477,29 +1756,29 @@ validity:
 
     #[test]
     fn validity_rejects_ratio_above_one() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 validity:
   ratio: 1.5
   predicates:
     - type: balance
       op: ">="
       value: "0"
-"#;
-        let err = TestConfig::from_yaml(yaml).unwrap_err();
+"#,
+        );
+        let err = TestConfig::from_yaml(&yaml).unwrap_err();
         assert!(err.to_string().contains("validity.ratio"));
     }
 
     #[test]
     fn validity_rejects_enabled_without_predicates() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 validity:
   ratio: 0.5
-"#;
-        let err = TestConfig::from_yaml(yaml).unwrap_err();
+"#,
+        );
+        let err = TestConfig::from_yaml(&yaml).unwrap_err();
         assert!(err.to_string().contains("validity.predicates must be non-empty"));
     }
 
@@ -1533,6 +1812,105 @@ validity:
     }
 
     #[test]
+    fn revert_arb_lead_payload_round_trips_to_runtime() {
+        let yaml = r#"
+transaction_submission_rpcs: http://localhost:7545
+transactions:
+  - weight: 100
+    type: double_counter
+    contract: "0x1111111111111111111111111111111111111111"
+validity:
+  ratio: 1.0
+  priority_lead_ratio: 0.3
+  priority_lead_multiplier: 20
+  priority_lead_payload:
+    type: revert_arb
+    contract: "0x1111111111111111111111111111111111111111"
+    gas_limit: 2000000
+  predicates:
+    - type: block_number
+      op: "<="
+      offset: "25"
+"#;
+        let config = TestConfig::from_yaml(yaml).unwrap();
+        let contract = address!("1111111111111111111111111111111111111111");
+        assert!(matches!(
+            config.validity.priority_lead_payload,
+            Some(TxTypeConfig::RevertArb { contract: c, gas_limit: 2_000_000 }) if c == contract
+        ));
+
+        let load = config.to_load_config(Some(1337)).unwrap();
+        load.validate().unwrap();
+        assert!(matches!(
+            load.validity_priority_lead_payload,
+            Some(TxType::RevertArb { contract: c, gas_limit: 2_000_000 }) if c == contract
+        ));
+        assert!(
+            matches!(load.transactions[0].tx_type, TxType::DoubleCounter { .. }),
+            "the weighted mix stays on the regular payload"
+        );
+    }
+
+    #[test]
+    fn revert_arb_gas_limit_defaults_and_rejects_out_of_range_values() {
+        let yaml = config_yaml(
+            r#"
+transactions:
+  - weight: 100
+    type: revert_arb
+    contract: "0x1111111111111111111111111111111111111111"
+"#,
+        );
+        let load = TestConfig::from_yaml(&yaml).unwrap().to_load_config(Some(1337)).unwrap();
+        assert!(matches!(
+            load.transactions[0].tx_type,
+            TxType::RevertArb { gas_limit: DEFAULT_REVERT_ARB_GAS_LIMIT, .. }
+        ));
+
+        let yaml = config_yaml(
+            r#"
+transactions:
+  - weight: 100
+    type: revert_arb
+    contract: "0x1111111111111111111111111111111111111111"
+    gas_limit: 21100
+"#,
+        );
+        let error = TestConfig::from_yaml(&yaml).unwrap().to_load_config(Some(1337)).unwrap_err();
+        assert!(error.to_string().contains("revert_arb gas_limit must be within"), "{error}");
+
+        let yaml = config_yaml(
+            r#"
+transactions:
+  - weight: 100
+    type: revert_arb
+    contract: "0x1111111111111111111111111111111111111111"
+    gas_limit: 16777217
+"#,
+        );
+        let error = TestConfig::from_yaml(&yaml).unwrap().to_load_config(Some(1337)).unwrap_err();
+        assert!(error.to_string().contains("revert_arb gas_limit must be within"), "{error}");
+    }
+
+    #[test]
+    fn priority_lead_payload_requires_a_lead_cohort() {
+        let yaml = config_yaml(
+            r#"
+validity:
+  ratio: 1.0
+  priority_lead_payload:
+    type: transfer
+  predicates:
+    - type: block_number
+      op: "<="
+      offset: "25"
+"#,
+        );
+        let error = TestConfig::from_yaml(&yaml).unwrap_err();
+        assert!(error.to_string().contains("priority_lead_payload"), "{error}");
+    }
+
+    #[test]
     fn validity_priority_divisor_defaults_to_one_and_rejects_zero() {
         let config =
             TestConfig::from_yaml("transaction_submission_rpcs: http://localhost:8545").unwrap();
@@ -1563,9 +1941,8 @@ validity:
 
     #[test]
     fn parse_aerodrome_cl_config() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 transactions:
   - weight: 10
     type: aerodrome_cl
@@ -1573,8 +1950,9 @@ transactions:
     token_in: "0x4200000000000000000000000000000000000006"
     token_out: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
     tick_spacing: 200
-"#;
-        let config = TestConfig::from_yaml(yaml).unwrap();
+"#,
+        );
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         assert_eq!(config.transactions.len(), 1);
         match &config.transactions[0].tx_type {
             TxTypeConfig::AerodromeCl { tick_spacing, .. } => {
@@ -1586,9 +1964,8 @@ transactions:
 
     #[test]
     fn swap_configs_allow_missing_addresses_until_runtime_resolution() {
-        let yaml = r#"
-transaction_submission_rpcs: http://localhost:8545
-flashblocks_ws: ws://localhost:7111
+        let yaml = config_yaml(
+            r#"
 transactions:
   - weight: 50
     type: uniswap_v3
@@ -1596,9 +1973,10 @@ transactions:
   - weight: 50
     type: aerodrome_cl
     tick_spacing: 100
-"#;
+"#,
+        );
 
-        let config = TestConfig::from_yaml(yaml).unwrap();
+        let config = TestConfig::from_yaml(&yaml).unwrap();
         let error = config.to_load_config(Some(84538453)).unwrap_err();
         assert!(error.to_string().contains("uniswap_v3 router is required"));
     }

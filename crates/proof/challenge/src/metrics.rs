@@ -46,19 +46,25 @@ base_metrics::define_metrics! {
     proof_retries_total: counter,
 
     #[describe(
-        "Total number of proof sessions dropped after exceeding the maximum retry count"
+        "Total number of dispute attempts dropped after exceeding the maximum retry count"
     )]
     proof_retries_exhausted_total: counter,
 
-    #[describe("Total number of retryable proof session failures by reason")]
+    #[describe("Total number of retryable prover session failures by reason")]
     #[label(
         name = "reason",
         default = ["timeout", "malformed", "failed", "tee_validation_failed"]
     )]
     proof_session_failures_total: counter,
 
-    #[describe("Number of in-flight proof sessions")]
+    #[describe("Number of active dispute attempts")]
     pending_proofs: gauge,
+
+    #[describe(
+        "Total number of ZK dispute proofs the onchain verifier rejected with InvalidProof; \
+         the game is ignored, so any increase needs an operator"
+    )]
+    zk_invalid_proof_total: counter,
 
     #[describe("Number of games ignored after terminal proof-submission reverts")]
     ignored_games: gauge,
@@ -130,6 +136,7 @@ base_metrics::define_metrics! {
     game_finality_time_seconds: histogram,
 
     #[describe("Challenger account balance in wei")]
+    #[no_zero]
     account_balance_wei: gauge,
 }
 
@@ -159,18 +166,53 @@ impl ChallengerMetrics {
     /// Label value for a bond phase determination failure.
     pub const EVAL_ERROR_PHASE_READ: &str = "phase_read";
 
-    /// Label value for a proof session that exceeded its time budget.
+    /// Label value for a prover session that exceeded its time budget.
     pub const PROOF_FAILURE_TIMEOUT: &str = "timeout";
 
-    /// Label value for a proof session that returned `Succeeded` without a
+    /// Label value for a prover session that returned `Succeeded` without a
     /// usable result payload.
     pub const PROOF_FAILURE_MALFORMED: &str = "malformed";
 
-    /// Label value for a proof session that explicitly reported `Failed`.
+    /// Label value for a prover session that explicitly reported `Failed`.
     pub const PROOF_FAILURE_FAILED: &str = "failed";
 
     /// Label value for a TEE proof whose result failed local validation
     /// (e.g. signature or root mismatch) and is being retried via the ZK
     /// fallback path.
     pub const PROOF_FAILURE_TEE_VALIDATION: &str = "tee_validation_failed";
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
+
+    use super::ChallengerMetrics;
+
+    #[test]
+    fn balance_is_absent_until_observed_including_zero() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            ChallengerMetrics::init();
+            assert!(
+                !snapshotter.snapshot().into_vec().iter().any(|(key, _, _, _)| {
+                    key.key().name() == "base_challenger.account_balance_wei"
+                }),
+                "balance must be absent before a successful read"
+            );
+
+            ChallengerMetrics::account_balance_wei().set(0.0);
+            assert!(
+                snapshotter.snapshot().into_vec().iter().any(|(key, _, _, value)| {
+                    key.kind() == MetricKind::Gauge
+                        && key.key().name() == "base_challenger.account_balance_wei"
+                        && *value == DebugValue::Gauge(0.0.into())
+                }),
+                "an observed zero balance must be published"
+            );
+        });
+    }
 }

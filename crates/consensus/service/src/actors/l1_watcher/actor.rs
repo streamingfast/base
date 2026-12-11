@@ -14,7 +14,7 @@ use alloy_primitives::Address;
 use alloy_rpc_types_eth::{Filter, Log};
 use async_trait::async_trait;
 use base_common_genesis::{
-    RollupConfig, SystemConfigLog, SystemConfigUpdate, UnsafeBlockSignerUpdate,
+    BaseFeature, RollupConfig, SystemConfigLog, SystemConfigUpdate, UnsafeBlockSignerUpdate,
 };
 use base_protocol::BlockInfo;
 use futures::{Stream, StreamExt};
@@ -110,6 +110,10 @@ where
     l1_provider: L1Provider,
     /// The latest L1 head block.
     latest_head: watch::Sender<Option<BlockInfo>>,
+    /// The latest L1 safe block.
+    safe_head: watch::Sender<Option<BlockInfo>>,
+    /// The latest L1 finalized block.
+    finalized_head: watch::Sender<Option<BlockInfo>>,
     /// Client used to interact with the [`crate::DerivationActor`].
     derivation_client: L1WatcherDerivationClient_,
     /// The block signer sender.
@@ -118,6 +122,8 @@ where
     cancellation: CancellationToken,
     /// A stream over the latest head.
     head_stream: BlockStream,
+    /// A stream over the latest safe block.
+    safe_stream: BlockStream,
     /// A stream over the finalized block accepted as canonical.
     finalized_stream: BlockStream,
     /// Number of L1 blocks to keep distance from the L1 head for the derivation pipeline.
@@ -145,10 +151,13 @@ where
         rollup_config: Arc<RollupConfig>,
         l1_provider: L1Provider,
         l1_head_updates_tx: watch::Sender<Option<BlockInfo>>,
+        safe_head_tx: watch::Sender<Option<BlockInfo>>,
+        finalized_head_tx: watch::Sender<Option<BlockInfo>>,
         derivation_client: L1WatcherDerivationClient_,
         signer: Option<mpsc::Sender<Address>>,
         cancellation: CancellationToken,
         head_stream: BlockStream,
+        safe_stream: BlockStream,
         finalized_stream: BlockStream,
         verifier_l1_confs: u64,
         l1_head_number: Arc<AtomicU64>,
@@ -157,10 +166,13 @@ where
             rollup_config,
             l1_provider,
             latest_head: l1_head_updates_tx,
+            safe_head: safe_head_tx,
+            finalized_head: finalized_head_tx,
             derivation_client,
             block_signer_sender: signer,
             cancellation,
             head_stream,
+            safe_stream,
             finalized_stream,
             verifier_l1_confs,
             l1_head_number,
@@ -226,11 +238,21 @@ where
                         }
                         Some(head_block_info) => head_block_info,
                     },
+                    new_safe = self.safe_stream.next() => match new_safe {
+                        None => {
+                            return Err(L1WatcherActorError::StreamEnded);
+                        }
+                        Some(safe_block_info) => {
+                            self.safe_head.send_replace(Some(safe_block_info));
+                            continue;
+                        }
+                    },
                     new_finalized = self.finalized_stream.next() => match new_finalized {
                         None => {
                             return Err(L1WatcherActorError::StreamEnded);
                         }
                         Some(finalized_block_info) => {
+                            self.finalized_head.send_replace(Some(finalized_block_info));
                             self.derivation_client.send_finalized_l1_block(finalized_block_info).await.map_err(|e| {
                                 warn!(target: "l1_watcher", error = %e, "Error sending finalized l1 block update to derivation actor");
                                 L1WatcherActorError::DerivationClientError(e)
@@ -298,8 +320,8 @@ where
             let filter = Filter::new().address(filter_address).select(derivation_block.hash);
 
             // Log requests are retried until they succeed or the node shuts down, so an L1
-            // outage pauses this watcher instead of exiting the node. While waiting, the finalized
-            // stream is still served. The first head that arrives meanwhile is kept
+            // outage pauses this watcher instead of exiting the node. While waiting, the safe and
+            // finalized streams are still served. The first head that arrives meanwhile is kept
             // and processed next, and the head stream is not polled again until then.
             //
             // This head is abandoned only once L1 reports a different block at its height, that
@@ -327,9 +349,16 @@ where
                         None => return Err(L1WatcherActorError::StreamEnded),
                         Some(new_head) => newer_head = Some(new_head),
                     },
+                    new_safe = self.safe_stream.next() => match new_safe {
+                        None => return Err(L1WatcherActorError::StreamEnded),
+                        Some(safe_block_info) => {
+                            self.safe_head.send_replace(Some(safe_block_info));
+                        }
+                    },
                     new_finalized = self.finalized_stream.next() => match new_finalized {
                         None => return Err(L1WatcherActorError::StreamEnded),
                         Some(finalized_block_info) => {
+                            self.finalized_head.send_replace(Some(finalized_block_info));
                             self.derivation_client.send_finalized_l1_block(finalized_block_info).await.map_err(|e| {
                                 warn!(target: "l1_watcher", error = %e, "Error sending finalized l1 block update to derivation actor");
                                 L1WatcherActorError::DerivationClientError(e)
@@ -365,7 +394,10 @@ where
                 );
                 continue;
             };
-            let ecotone_active = self.rollup_config.is_ecotone_active(derivation_block.timestamp);
+            let ecotone_active = self.rollup_config.is_feature_active_cascading(
+                BaseFeature::BlobAwareL1Fees,
+                derivation_block.timestamp,
+            );
             for log in logs {
                 let sys_cfg_log = SystemConfigLog::new(log.into(), ecotone_active);
                 if let Ok(SystemConfigUpdate::UnsafeBlockSigner(UnsafeBlockSignerUpdate {
@@ -654,10 +686,6 @@ mod tests {
         fn sent_heads(&self) -> Vec<BlockInfo> {
             self.heads.lock().unwrap().clone()
         }
-
-        fn sent_finalized(&self) -> Vec<BlockInfo> {
-            self.finalized.lock().unwrap().clone()
-        }
     }
 
     // ---------------------------------------------------------------------------
@@ -688,17 +716,21 @@ mod tests {
         let l1_head_number = Arc::new(AtomicU64::new(0));
 
         let head_stream: BoxedBlockStream = Box::pin(futures::stream::iter(head_blocks));
-        // Finalized stream that never yields — actor will exit via head stream ending.
+        // Safe and finalized streams never yield — actor will exit via head stream ending.
+        let safe_stream: BoxedBlockStream = Box::pin(futures::stream::pending());
         let finalized_stream: BoxedBlockStream = Box::pin(futures::stream::pending());
 
         let actor = L1WatcherActor::new(
             Arc::new(RollupConfig::default()),
             fetcher,
             l1_head_tx,
+            watch::channel(None).0,
+            watch::channel(None).0,
             derivation_client.clone(),
             None,
             cancel,
             head_stream,
+            safe_stream,
             finalized_stream,
             verifier_l1_confs,
             Arc::clone(&l1_head_number),
@@ -710,31 +742,36 @@ mod tests {
         (derivation_client, l1_head_rx, l1_head_number)
     }
 
-    /// Run an [`L1WatcherActor`] with the given head and finalized streams for at most
-    /// `run_for`, with verifier confirmations disabled.
+    /// Run an [`L1WatcherActor`] with the given head and safe streams for at most `run_for`,
+    /// with verifier confirmations disabled.
     ///
-    /// Returns whether the actor exited on its own within that time, and the derivation client.
+    /// Returns whether the actor exited on its own within that time, the derivation client, and
+    /// the safe-head watch receiver.
     async fn run_actor_for<F: L1BlockFetcher>(
         fetcher: F,
         head_stream: BoxedBlockStream,
-        finalized_stream: BoxedBlockStream,
+        safe_stream: BoxedBlockStream,
         run_for: Duration,
-    ) -> (bool, RecordingDerivationClient) {
+    ) -> (bool, RecordingDerivationClient, watch::Receiver<Option<BlockInfo>>) {
         let derivation_client = RecordingDerivationClient::default();
+        let (safe_tx, safe_rx) = watch::channel(None);
         let actor = L1WatcherActor::new(
             Arc::new(RollupConfig::default()),
             fetcher,
+            watch::channel(None).0,
+            safe_tx,
             watch::channel(None).0,
             derivation_client.clone(),
             None,
             CancellationToken::new(),
             head_stream,
-            finalized_stream,
+            safe_stream,
+            Box::pin(futures::stream::pending()),
             0,
             Arc::new(AtomicU64::new(0)),
         );
         let exited = tokio::time::timeout(run_for, actor.start(())).await.is_ok();
-        (exited, derivation_client)
+        (exited, derivation_client, safe_rx)
     }
 
     /// A stream that yields `blocks` and then stays open without yielding.
@@ -844,7 +881,7 @@ mod tests {
         // simulated outage. The actor must ride it out instead of exiting.
         let fetcher = MockFetcher::fail_times(30);
         let call_count = Arc::clone(&fetcher.call_count);
-        let (exited, client) = run_actor_for(
+        let (exited, client, _) = run_actor_for(
             fetcher,
             open_stream(vec![block_at(1)]),
             open_stream(vec![]),
@@ -867,7 +904,7 @@ mod tests {
         let fetcher = HashFailingFetcher::new(stale.hash, u32::MAX, B256::repeat_byte(0xff));
         let fetched = Arc::clone(&fetcher.fetched);
 
-        let (exited, client) = run_actor_for(
+        let (exited, client, _) = run_actor_for(
             fetcher,
             open_stream(vec![stale, block_at(2)]),
             open_stream(vec![]),
@@ -889,7 +926,7 @@ mod tests {
         let fetcher = HashFailingFetcher::new(first.hash, 3, first.hash);
         let fetched = Arc::clone(&fetcher.fetched);
 
-        let (exited, client) = run_actor_for(
+        let (exited, client, _) = run_actor_for(
             fetcher,
             open_stream(vec![first, block_at(2)]),
             open_stream(vec![]),
@@ -904,14 +941,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn hung_reorg_check_does_not_stall_finalized_blocks() {
-        // A reorg check runs once a newer head waits. If it hangs during the outage, the
-        // finalized block arriving later must still reach derivation, and the head must not be
-        // abandoned.
+    async fn hung_reorg_check_does_not_stall_safe_head_updates() {
+        // A reorg check runs once a newer head waits. If it hangs during the outage, the safe
+        // block arriving later must still be published, and the head must not be abandoned.
         let first = block_at(1);
         let fetcher =
             HashFailingFetcher::new(first.hash, u32::MAX, first.hash).with_hanging_block_lookup();
-        let late_finalized: BoxedBlockStream = Box::pin(
+        let late_safe: BoxedBlockStream = Box::pin(
             futures::stream::once(Box::pin(async {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 block_at(7)
@@ -919,17 +955,16 @@ mod tests {
             .chain(futures::stream::pending()),
         );
 
-        let (exited, client) = run_actor_for(
+        let (exited, client, safe_rx) = run_actor_for(
             fetcher,
             open_stream(vec![first, block_at(2)]),
-            late_finalized,
+            late_safe,
             Duration::from_secs(5 * 60),
         )
         .await;
 
         assert!(!exited);
-        let finalized: Vec<_> = client.sent_finalized().iter().map(|b| b.number).collect();
-        assert_eq!(finalized, vec![7]);
+        assert_eq!(safe_rx.borrow().unwrap().number, 7);
         let sent: Vec<_> = client.sent_heads().iter().map(|b| b.number).collect();
         assert_eq!(sent, vec![1]);
     }
@@ -943,7 +978,7 @@ mod tests {
         let fetcher = HashFailingFetcher::new(first.hash, u32::MAX, first.hash);
         let fetched = Arc::clone(&fetcher.fetched);
 
-        let (exited, client) = run_actor_for(
+        let (exited, client, _) = run_actor_for(
             fetcher,
             open_stream(vec![first, block_at(2)]),
             open_stream(vec![]),
@@ -958,11 +993,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn finalized_blocks_reach_derivation_while_head_logs_are_failing() {
+    async fn safe_head_updates_while_head_logs_are_failing() {
         let head = block_at(1);
         let fetcher = HashFailingFetcher::new(head.hash, u32::MAX, head.hash);
 
-        let (exited, client) = run_actor_for(
+        let (exited, _, safe_rx) = run_actor_for(
             fetcher,
             open_stream(vec![head]),
             open_stream(vec![block_at(7)]),
@@ -971,8 +1006,7 @@ mod tests {
         .await;
 
         assert!(!exited);
-        let finalized: Vec<_> = client.sent_finalized().iter().map(|b| b.number).collect();
-        assert_eq!(finalized, vec![7]);
+        assert_eq!(safe_rx.borrow().unwrap().number, 7);
     }
 
     // ---------------------------------------------------------------------------
