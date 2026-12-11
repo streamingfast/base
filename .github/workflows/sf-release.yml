@@ -3,10 +3,20 @@ name: Build, push and release (if tag)
 # A release tag is created by sf-publish-release.yml (sfreleaser), which publishes the GitHub release
 # drafted by sf-draft-release.yml and starts this workflow on the tag with workflow_dispatch. There is no
 # push trigger on tags on purpose: a tag pushed by hand would start a second build of the same release.
+# Pull requests and pushes to `release/1.x` only run the workspace check and the Firehose tests (the `check` job) and build no
+# image. The push run saves the Rust cache on the base branch, the only scope a pull request can
+# restore from. Images are built for `firehose/*` branch pushes and manual dispatch (which is how
+# a release tag starts its build).
+#
+# Single architecture (linux/amd64) on the 16-core org runner. Every host we serve runs amd64, so
+# there is no arm64 image, binary or manifest. Re-introduce a matrix and a manifest job here if
+# arm64 becomes worthwhile.
 on:
   push:
     branches:
+      - "release/1.x"
       - "firehose/*"
+  pull_request:
   workflow_dispatch:
     inputs:
       firehose_ethereum:
@@ -19,19 +29,45 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # Checks that the whole workspace compiles and runs the Firehose tests (the tracer crates and the
+  # live tracing test through the node runner). The other tests, including the Docker-backed system
+  # tests, are left out on purpose. Also runs on pushes to `release/1.x` so the Rust cache exists on the base branch: a pull request restores caches from its base branch, never from
+  # another pull request.
+  check:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/release/1.x'
+    # 16-core org runner. Any other repository (a fork) falls back to a standard runner, so it
+    # does not queue forever for a runner it cannot reach.
+    runs-on: ${{ github.repository == 'streamingfast/base' && 'sf-ubuntu-24.04-16core' || 'ubuntu-24.04' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup
+        with:
+          foundry: "true"
+          native-deps: "true"
+          rust-cache-shared-key: sf-check
+          # A pull request cache is readable by no other pull request: only restore it.
+          rust-cache-save: ${{ github.event_name != 'pull_request' }}
+
+      # `base-test-utils` embeds the compiled test contracts, so the workspace needs them built.
+      - name: Build test contracts
+        run: cd crates/utilities/test-utils/contracts && forge soldeer install && forge build
+
+      - name: Cargo check
+        run: cargo check --workspace --all-targets
+
+      - name: Firehose tracer tests
+        run: cargo test -p base-execution-firehose -p base-firehose-tests
+
+      - name: Firehose live tracing test
+        run: cargo test -p base-node-runner --test firehose_live_tracing
+
   build:
-    strategy:
-      matrix:
-        include:
-          - platform: linux/amd64
-            platform_suffix: amd64
-            runner: ubuntu-22.04
-
-          - platform: linux/arm64
-            platform_suffix: arm64
-            runner: ubuntu-22.04-arm
-
-    runs-on: ${{ matrix.runner }}
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/firehose/')
+    # 16-core org runner, see the `check` job.
+    runs-on: ${{ github.repository == 'streamingfast/base' && 'sf-ubuntu-24.04-16core' || 'ubuntu-24.04' }}
 
     permissions:
       contents: read
@@ -68,18 +104,18 @@ jobs:
           tags: |
             type=ref,event=tag,prefix=
             type=sha,prefix=
-            type=sha,prefix=,suffix=-${{ steps.extract-version.outputs.VERSION }}-${{ matrix.platform_suffix }}
+            type=sha,prefix=,suffix=-${{ steps.extract-version.outputs.VERSION }}
             type=edge,branch=firehose/0.7.x,priority=1
             type=edge,branch=firehose/*,priority=1
           flavor: |
             latest=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref, 'beta') && !contains(github.ref, 'rc') }}
 
-      - name: Build and push Docker image (${{ matrix.platform }})
+      - name: Build and push Docker image (linux/amd64)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile.sf
-          platforms: ${{ matrix.platform }}
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -87,55 +123,9 @@ jobs:
           build-args: |
             FIREHOSE_ETHEREUM=${{ inputs.firehose_ethereum || 'latest' }}
           cache-from: |
-            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform_suffix }}
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-amd64
           cache-to: |
-            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.platform_suffix }},mode=max,compression=zstd,image-manifest=true,oci-mediatypes=true
-
-  push:
-    needs: build
-    runs-on: ubuntu-22.04
-
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - name: Docker login
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate docker tags/labels from github build context
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=tag,prefix=
-            type=sha,prefix=
-            type=edge,branch=firehose/0.7.x,priority=1
-            type=edge,branch=firehose/*,priority=1
-          flavor: |
-            latest=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref, 'beta') && !contains(github.ref, 'rc') }}
-          sep-tags: ","
-
-      - name: Extract image
-        id: image
-        run: |
-          version="edge"
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            version=${GITHUB_REF#refs/tags/}
-          fi
-          echo "ID=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${GITHUB_SHA::7}-${version}" >> "$GITHUB_OUTPUT"
-
-      - name: Create and push manifest images
-        uses: Noelware/docker-manifest-action@0.4.3
-        with:
-          inputs: "${{ steps.meta.outputs.tags }}"
-          images: "${{ steps.image.outputs.ID }}-amd64, ${{ steps.image.outputs.ID }}-arm64"
-          push: true
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-amd64,mode=max,compression=zstd,image-manifest=true,oci-mediatypes=true
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -161,8 +151,7 @@ jobs:
 
       - name: Extract assets
         run: |
-          docker cp $(docker create --platform=linux/amd64 ${{ steps.image.outputs.ID }}-amd64):/usr/local/bin/base-reth-node ./base-reth-node_linux_amd64
-          docker cp $(docker create --platform=linux/arm64 ${{ steps.image.outputs.ID }}-arm64):/usr/local/bin/base-reth-node ./base-reth-node_linux_arm64
+          docker cp $(docker create --platform=linux/amd64 ${{ steps.image.outputs.ID }}):/usr/local/bin/base-reth-node ./base-reth-node_linux_amd64
 
       # The release itself (notes, pre-release flag) is drafted by sf-draft-release.yml and published by
       # sf-publish-release.yml (`kind: application` in .sfreleaser), this only adds
@@ -171,4 +160,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${GITHUB_REF#refs/tags/}" ./base-reth-node_linux_amd64 ./base-reth-node_linux_arm64 --clobber --repo "${{ github.repository }}"
+          gh release upload "${GITHUB_REF#refs/tags/}" ./base-reth-node_linux_amd64 --clobber --repo "${{ github.repository }}"
