@@ -3,7 +3,7 @@ name: Build, push and release (if tag)
 # A release tag is created by sf-publish-release.yml (sfreleaser), which publishes the GitHub release
 # drafted by sf-draft-release.yml and starts this workflow on the tag with workflow_dispatch. There is no
 # push trigger on tags on purpose: a tag pushed by hand would start a second build of the same release.
-# Pull requests and pushes to `release/1.x` only run `cargo check` (the `check` job) and build no
+# Pull requests and pushes to `release/1.x` only run the Firehose tests (the `check` job) and build no
 # image. The push run saves the Rust cache on the base branch, the only scope a pull request can
 # restore from. Images are built for `firehose/*` branch pushes and manual dispatch (which is how
 # a release tag starts its build).
@@ -29,8 +29,9 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # Validates that the workspace compiles. Also runs on pushes to `release/1.x` so the Rust cache
-  # exists on the base branch: a pull request restores caches from its base branch, never from
+  # Compiles the node binaries and runs the Firehose tests (the tracer crates and the live tracing
+  # test through the node runner). The Docker-backed system tests and the rest of the workspace
+  # are left out on purpose. Also runs on pushes to `release/1.x` so the Rust cache exists on the base branch: a pull request restores caches from its base branch, never from
   # another pull request.
   check:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/release/1.x'
@@ -44,18 +45,19 @@ jobs:
 
       - uses: ./.github/actions/setup
         with:
-          components: clippy,rustfmt
-          foundry: "true"
           native-deps: "true"
           rust-cache-shared-key: sf-check
           # A pull request cache is readable by no other pull request: only restore it.
           rust-cache-save: ${{ github.event_name != 'pull_request' }}
 
-      - name: Build test contracts
-        run: cd crates/utilities/test-utils/contracts && forge soldeer install && forge build
+      - name: Check the node binaries
+        run: cargo check -p base-reth-node -p base-consensus
 
-      - name: Cargo check
-        run: cargo check --workspace --all-targets
+      - name: Firehose tracer tests
+        run: cargo test -p base-execution-firehose -p base-firehose-tests
+
+      - name: Firehose live tracing test
+        run: cargo test -p base-node-runner --test firehose_live_tracing
 
   build:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/firehose/')
